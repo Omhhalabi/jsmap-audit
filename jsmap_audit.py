@@ -277,6 +277,121 @@ TIER2_PATTERN = re.compile(
     r"""['"`]?(""" + _KEYNAME + r""")\b['"`]?\s*[:=]\s*['"`]([^'"`\s]{12,200})['"`]""",
     re.I,
 )
+# Two blunt value rules used to sit here -- one denying lowercase words joined by - or _,
+# one denying any value containing a comma, colon, equals or question mark. Both were
+# written to suppress false positives that a `;`-only boundary let in, and both were
+# deleted once the boundary was fixed: with the real boundary they changed no finding on
+# the corpus that motivated them, while between them they blinded the scan to `=`-padded
+# base64, to connection strings, and to every prefixed key shape such as `acme_prod_<hex>`.
+# A suppressor that is only needed because something upstream is wrong is the wrong fix.
+#
+# A third rule was tried in their place, denying lowercase words joined by hyphens, on the
+# claim that "a credential of that exact shape does not exist". That claim is false: a
+# hyphen-joined word passphrase -- `correct-horse-battery-staple` -- is exactly that
+# shape, and the rule dropped it behind a ternary while the direct path still reported it.
+# It was also applied to the expression path only, so one value was denied or reported
+# depending on how the build happened to write it. Measured on the corpus, with the
+# boundary fixed it changed no finding, so it is gone too. A CSS class reaching the report
+# as a Tier-2 candidate is the intended cost of Tier 2.
+#
+# TIER2_PATTERN needs the quoted value adjacent to the `:` or `=`. Build config very often
+# puts an expression there instead -- `apiKey = isDev ? "a" : isProd ? "b" : "c"` -- and
+# every branch is then invisible. Found on a real target: two then-live API keys sat
+# behind a nested ternary and the detector reported the bundle clean. So when a key name is
+# followed by an expression rather than a literal, take the rest of the statement and pull
+# EVERY quoted literal out of it; each is a candidate, filtered by the same value rules.
+# No lookahead for "an expression follows". One used to require a non-quote after the
+# `:` or `=`, on the reasoning that a literal there is the direct pattern's job. That was
+# wrong, and measuring it on one corpus is what hid the error: `apiKey:"devmode"||"<key>"`
+# starts with a literal, so the scan never ran, and the direct pattern then matched only
+# the placeholder -- which its own rules reject. The key was reported by nobody. The scan
+# now runs on every key name; the duplicate that creates on a direct hit is suppressed by
+# value below, which is cheaper to reason about than a guard that silently drops a branch.
+TIER2_EXPR_HEAD = re.compile(
+    r"""['"`]?(""" + _KEYNAME + r""")\b['"`]?\s*[:=]\s*""", re.I)
+TIER2_EXPR_LITERAL = re.compile(r"""['"`]([^'"`\s]{12,200})['"`]""")
+TIER2_EXPR_REACH = 400
+
+# After one of these a `/` starts a regex literal; after an identifier, a `)` or a `]` it
+# is division. "" covers the start of the scan, where a regex may also begin.
+REGEX_CAN_FOLLOW = frozenset(("", "(", ",", "=", ":", "[", "!", "&", "|", "?", "{", "}",
+                              ";", "+", "-", "*", "%", "~", "^", "<", ">"))
+
+
+def assignment_extent(text, start, limit=TIER2_EXPR_REACH):
+    """How far the assignment that begins at `start` runs, bounded by `limit`.
+
+    `;` alone is the wrong boundary. Minified webpack and Rollup output puts a whole
+    module body in one comma expression, so a 400-byte window with no semicolon in it
+    swallowed every nearby literal: measured, 882 KB of that shape produced 95,986
+    findings in 11 s, and the cost per byte doubled as the input doubled.
+
+    The real end of `key: <expr>` is a `;` OR a comma at depth zero -- inside parens,
+    brackets or braces a comma is an argument or element separator and does not end
+    anything. Both are skipped inside strings and comments, so a `;` or `,` in a string
+    literal no longer truncates the scan and hide the branch after it.
+    """
+    i, n = start, min(len(text), start + limit)
+    depth = 0
+    prev = ""          # last significant character, to tell a regex from a division
+    while i < n:
+        c = text[i]
+        if c in "\"'`":
+            q, i = c, i + 1
+            while i < n and text[i] != q:
+                i += 2 if text[i] == "\\" else 1
+            i += 1
+            prev = '"'
+            continue
+        if c == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if c == "/" and i + 1 < n and text[i + 1] == "*":
+            j = text.find("*/", i + 2)
+            i = n if j == -1 or j >= n else j + 2
+            continue
+        if c == "/" and prev in REGEX_CAN_FOLLOW:
+            # A regex literal, not division. Without this a quote inside a character
+            # class -- `s.replace(/["]/g,"")` -- opened a phantom string and the extent
+            # ran to EOF, attributing the NEXT statement's literal to this key; and a
+            # bracket in one -- `/[)]/` -- closed the depth early and lost the value.
+            # `prev` is what tells the two apart: after an identifier, `)` or `]` a slash
+            # divides; after an operator, a comma, a brace or nothing it starts a regex.
+            i += 1
+            klass = False
+            while i < n:
+                ch = text[i]
+                if ch == "\\":
+                    i += 2
+                    continue
+                if ch == "[":
+                    klass = True
+                elif ch == "]":
+                    klass = False
+                elif ch == "/" and not klass:
+                    i += 1
+                    break
+                elif ch == "\n":
+                    break        # an unterminated regex: not one after all
+                i += 1
+            prev = "/"
+            continue
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            if depth == 0:
+                return i          # closed the enclosing object/call: the value ends here
+            depth -= 1
+        elif c == ";":
+            return i
+        elif c == "," and depth == 0:
+            return i
+        if not c.isspace():
+            prev = c
+        i += 1
+    return n
+
 # Values that look like secrets and are not. Minified vendor code is full of these.
 # The alphabetic-only rule is length-bounded: `correcthorsebatterystaple` is a real
 # passphrase shape and an unbounded ^[A-Za-z]+$ deny drops it.
@@ -491,6 +606,42 @@ def detect_secrets(unit, mapped):
             "value": value[:MAX_VALUE], "loc": _loc(unit, text, m.start(), mapped),
             "context": ctx,
         })
+
+    # the expression form: key name, then an expression, not a literal.
+    # analyze()'s dedupe keys on (detector, kind, value), so it does NOT collapse the same
+    # value reported under two different kinds -- a tier-1 pattern and this scan both
+    # firing on one token produced two rows for one secret. Keyed on the VALUE, not the
+    # offset: tier 1 points at the token, this scan at the quote before it, so the offsets
+    # of one secret legitimately differ by one and never matched.
+    _already = {(f.get("kind", ""), f.get("value")) for f in out}
+    for m in TIER2_EXPR_HEAD.finditer(text):
+        name = m.group(1)
+        tail = text[m.end():assignment_extent(text, m.end())]
+        for lit in TIER2_EXPR_LITERAL.finditer(tail):
+            value = lit.group(1)
+            if TIER2_DENY_VALUE.match(value):
+                continue
+            if TIER2_DENY_TEMPLATE.search(value):
+                continue
+            if TIER2_DENY_CONTEXT.search(value) or TIER2_DENY_CONTEXT.search(name):
+                continue
+            if TIER2_DENY_CODEY.search(value) or looks_like_identifier(value):
+                continue
+            off = m.end() + lit.start()
+            # keyed on (kind, value): keyed on the value alone this dropped the second
+            # of two DIFFERENT key names that share one secret.
+            _key = ("keyname:" + name, value[:MAX_VALUE])
+            if _key in _already or any(v == value[:MAX_VALUE] and not k.startswith("keyname:")
+                                       for k, v in _already):
+                continue              # already reported, by a more specific pattern
+            _already.add(_key)
+            out.append({
+                "detector": "secrets", "kind": "keyname:" + name, "tier": 2,
+                "value": value[:MAX_VALUE], "loc": _loc(unit, text, off, mapped),
+                "context": _snippet(text, off, 120),
+            })
+    # NOT dedupe() here: that returns final report entries keyed on "locations", while
+    # every caller of a detector expects raw findings keyed on "loc".
     return out
 
 
@@ -564,11 +715,54 @@ GUARD_PATTERNS = (
     ("hasPermission",   r"\bhas_?[Pp]ermission\s*\("),
     ("can()",           r"\b(?:user)?[Cc]an(?:Access|Edit|View|Delete)?\s*\("),
     ("checkPermission", r"\bcheck_?[Pp]ermissions?\s*\("),
-    ("role-compare",    r"\.role\s*===?\s*[\"'`]"),
+    # Captures whatever is between the quotes; see ARIA_ROLES. A character class was
+    # tried here and widened twice, and it still dropped `admin/billing`, `2fa_admin`,
+    # `super admin!`, `tenant(admin)` and `${R.ADMIN}` -- all of which the version before
+    # this one reported, because it captured nothing and filtered nothing. Enumerating the
+    # characters an application may put in a role name is the same mistake as enumerating
+    # the names: the value is filtered against ARIA afterwards, which is a closed set.
+    ("role-compare",    r"\.role\s*===?\s*[\"'`]([^\"'`]{0,60})[\"'`]"),
     ("permissions.has", r"\b(?:permissions|scopes|roles|grants)\s*\.\s*(?:includes|has|indexOf)\s*\("),
     ("requireAuth",     r"\brequire(?:Auth|Admin|Role|Permission)\w*\s*\("),
 )
 RE_GUARDS = tuple((kind, re.compile(pat)) for kind, pat in GUARD_PATTERNS)
+
+# `role` is an ARIA attribute far more often than an authorization field: on a real target
+# a UI library's `.role==="separator"` was reported as a privilege guard. Requiring the
+# compared value to be in ROLE_WORDS fixed that and cost far too much -- it dropped
+# PartnerAdmin, SUPER_ADMIN, ROLE_ADMIN, tenantAdmin, client-admin, tenant_owner and
+# case_manager, i.e. every application-specific privilege name, which is most of them. A
+# vocabulary of 32 words cannot enumerate an application's roles, but ARIA's roles ARE a
+# closed set, so this is the direction that can be enumerated: deny these, allow the rest.
+ARIA_ROLES = frozenset((
+    "alert", "alertdialog", "application", "article", "banner", "blockquote", "button",
+    "caption", "cell", "checkbox", "code", "columnheader", "combobox", "command",
+    "complementary", "composite", "contentinfo", "definition", "deletion", "dialog",
+    "directory", "document", "emphasis", "feed", "figure", "form", "generic", "grid",
+    "gridcell", "group", "heading", "img", "input", "insertion", "landmark", "link",
+    "list", "listbox", "listitem", "log", "main", "marquee", "math", "menu", "menubar",
+    "menuitem", "menuitemcheckbox", "menuitemradio", "meter", "navigation", "none",
+    "note", "option", "paragraph", "presentation", "progressbar", "radio", "radiogroup",
+    "range", "region", "roletype", "row", "rowgroup", "rowheader", "scrollbar", "search",
+    "searchbox", "section", "sectionhead", "select", "separator", "slider", "spinbutton",
+    "status", "strong", "structure", "subscript", "superscript", "switch", "tab",
+    "table", "tablist", "tabpanel", "term", "textbox", "time", "timer", "toolbar",
+    "tooltip", "tree", "treegrid", "treeitem", "widget", "window",
+    # added after a review found these reported as privilege guards
+    "mark", "comment", "suggestion", "associationlist", "associationlistitemkey",
+    "associationlistitemvalue", "graphics-document", "graphics-object",
+    "graphics-symbol", "doc-chapter", "doc-abstract", "doc-appendix", "doc-biblioentry",
+    "doc-bibliography", "doc-cover", "doc-credit", "doc-endnote", "doc-footnote",
+    "doc-glossary", "doc-index", "doc-introduction", "doc-notice", "doc-pagebreak",
+    "doc-part", "doc-preface", "doc-subtitle", "doc-toc",
+))
+# Six non-ARIA words sat here as "UI furniture" -- horizontal, vertical, inherit, default,
+# primary, secondary. Measured against the corpus that motivated this, the only `.role`
+# comparison in 1 MB of real bundles is against `separator`, a genuine ARIA role, so the
+# six suppressed nothing; and `default` and `primary` are plausible application role names,
+# which is the over-suppression this change exists to undo. They also made the claim above
+# false: the set is only closed while it holds ARIA and nothing else.
+
 
 # Role names, taken only where the string sits in a role-ish context. A bare "admin"
 # anywhere in a bundle means nothing; "role: 'admin'" or hasRole('admin') does.
@@ -632,6 +826,8 @@ def detect_workflow(unit, mapped):
     text = unit.body
     for kind, rx in RE_GUARDS:
         for m in rx.finditer(text):
+            if kind == "role-compare" and (m.group(1) or "").lower() in ARIA_ROLES:
+                continue              # ARIA or UI furniture, not a privilege
             out.append({
                 "detector": "workflow", "kind": "guard:" + kind, "tier": 1,
                 "value": text[m.start():m.start() + 80],
@@ -902,6 +1098,9 @@ WF_SRC = (
     'var doc="see user@example.com for the docs";'  # must NOT be reported
     'var ih="https://box.internal/api";'
     'var ip="10.44.2.19";var tk="FIXT-4471";var dbg={debug:true};'
+    # The shape a UI library produces, which was reported as a privilege guard. Written
+    # out rather than copied: the original line was byte-identical to a vendor bundle.
+    'var sep = cfg.role==="presentation"?"a":"b";'
 )
 
 # A guard whose block is further away than the matcher will reach: a very long condition
@@ -3413,6 +3612,8 @@ def selftest(log):
         '{"sub":"fixture"}',
         '{"sub":"admin"}',          # generic word, in a fixture that reads /admin/users
         "fakesignaturevalue",
+        # the base64 fixture that guards the = padding rule, decoded and signed off here
+        "helloworldsecretvalue",
     ))
     HOST_ALLOW = frozenset((
         "web.archive.org", "archive.org", "raw.githubusercontent.com", "github.com",
@@ -3668,6 +3869,276 @@ def selftest(log):
                           "OK" if _benign_ok else "FAIL"))
     ok = ok and _benign_ok
 
+    # --- the whole pipeline, not just the detectors. Every check in this suite calls a
+    # detector directly, so a detector that returns the WRONG SHAPE passes all of them and
+    # still crashes analyze() on the first real run -- which is exactly what happened when
+    # the expression scan returned report entries where raw findings were expected.
+    import tempfile as _tf
+    import shutil as _sh
+    _d = _tf.mkdtemp()
+    _p = Path(_d) / "e2e.js"
+    _p.write_text(
+        'var cfg={apiKey:t?"free":h?"p' + "deadbeefcafe1234567890abcdef0123456789ab" + '":"x"};'
+        'if(u.isAdmin){fetch("/api/v2/admin/e2e");}el.innerHTML=q;',
+        encoding="utf-8")
+
+    # built from the REAL parser, not a hand-rolled stub: a stub drifts the moment a flag
+    # is added, and then the end-to-end check stops running rather than failing loudly.
+    _e2e_ok = True
+    try:
+        _eargs = build_parser().parse_args([str(_p), "--out", _d])
+        _eargs.stamp = "fixture"      # main() sets this, the parser does not
+        _rep = analyze(_eargs, lambda *a: None)
+        _kinds = {f["detector"] for f in _rep["findings"]}
+        _e2e_ok = ("secrets" in _kinds and "endpoints" in _kinds and "sinks" in _kinds
+                   and bool((_rep.get("workflow") or {}).get("guarded_confirmed"))
+                   and not _rep.get("errors"))
+        _why = "" if _e2e_ok else " (kinds=%s errors=%s)" % (sorted(_kinds), _rep.get("errors"))
+    except Exception as _exc:
+        _e2e_ok, _why = False, " (%s: %s)" % (type(_exc).__name__, _exc)
+    finally:
+        # mkdtemp does not clean up after itself. Without this the suite litters a
+        # directory of reports on every run -- 24 of them had accumulated locally, and CI
+        # runs this on six jobs.
+        _sh.rmtree(_d, ignore_errors=True)
+    print("  %-34s %s%s" % ("e2e:analyze() runs end to end",
+                            "OK" if _e2e_ok else "FAIL", _why))
+    ok = ok and _e2e_ok
+    print("  %-34s %s" % ("e2e:and cleans up after itself",
+                          "OK" if not Path(_d).exists() else "FAIL"))
+    ok = ok and not Path(_d).exists()
+
+    # --- secrets behind an expression. Recorded on a real target: two then-live API keys
+    # sat in `apiKey = isTest ? "free" : host.includes("x") ? "KEY1" : "KEY2"` and the
+    # detector called the bundle clean, because the direct pattern needs the literal next
+    # to the `=`. The key below is synthetic; the real ones are not published.
+    #
+    # Written unsplit ON PURPOSE. As `"p" + "deadbeef..."` a plaintext grep for the
+    # assembled value returned zero -- which is exactly how a real identifier once slipped
+    # past a sweep of this file. A fixture a sweep cannot see is a fixture nobody checks.
+    _FAKE = "pdeadbeefcafe1234567890abcdef0123456789ab"
+    _expr_cases = (
+        ("a key behind a nested ternary is found",
+         'var x={apiKey:t?"free":h.indexOf("a.test")>-1?"%s":"q1234567890ab"};' % _FAKE,
+         True),
+        ("a key behind a || fallback is found",
+         'var x={apiKey:process.env.K||"%s"};' % _FAKE, True),
+        # the two false-positive shapes measured on that same corpus, 24 of them
+        # Reported, deliberately. Three rules were tried to suppress this and each cost a
+        # real credential shape -- the last one dropped `correct-horse-battery-staple`.
+        # Tier 2 is candidates for a human, and a CSS class is a cheaper thing to read past
+        # than a passphrase is to miss.
+        ("a CSS class near a password key IS reported, by design",
+         'var x={password:a?"append-inner-icon":"btn-signin-reset-link"};', True),
+        ("a hyphen-joined passphrase behind a ternary is found",
+         'var x={passphrase:isDev?d:"correct-horse-battery-staple"};', True),
+        # the key must be followed by an EXPRESSION for the wider scan to run at all;
+        # with a literal right after the colon this never reached the splice path, and
+        # deleting the splice rule changed nothing.
+        # RECORDED from a real bundle: removing the splice rule took that corpus from 2
+        # findings to 12. Reproducing it needs the right byte alignment -- the SHORT
+        # literal "ab" fails the 12-char floor, so its closing quote is then read as an
+        # OPENING quote and the code between it and the next quote becomes the match.
+        # That is how a fragment like `,type:q.showToggle?` ever looked like a
+        # credential. The shape is from a real bundle; these bytes are not.
+        ("a fragment spliced between two literals is not",
+         'var x={password:a?b:c,k:"ab",type:q.showToggle?"text12345678":"pw"};',
+         False),
+        # short AND alphanumeric: `free`/`paid` are rejected by the alphabetic-only rule
+        # whatever the length floor does, so they could not test the floor.
+        ("a short alphanumeric branch is not",
+         'var x={apiKey:t?"a1b2":"c3d4"};', False),
+        # a credential-shaped literal in the NEXT statement must not be attributed to this
+        # key; without the boundary the scan reaches 400 bytes into unrelated code.
+        ("a value past the statement end is not attributed",
+         'var x={apiKey:t?"free":"paid"};var z="a1b2c3d4e5f6g7h8";', False),
+        # guards the shared rule: these characters may only be denied on the wider scan
+        ("a base64 secret ending in = is still found",
+         'var c={clientSecret:"aGVsbG93b3JsZHNlY3JldHZhbHVl=="};', True),
+        # The shapes two blunt deny rules used to blind, each on the EXPRESSION path --
+        # the path they were applied to. The earlier control for this tested the DIRECT
+        # path, so it passed while the expression path stayed blind.
+        ("base64 with = padding, behind a ternary",
+         'var x={clientSecret:t?"":"aGVsbG93b3JsZHNlY3JldHZhbHVl=="};', True),
+        ("a connection string with , and =, behind a ternary",
+         'var x={connectionString:t?"":"Server=db1,Database=app,Pwd=hunter2hunter2"};',
+         True),
+        ("a prefixed custom key, behind a ternary",
+         'var x={apiKey:t?"free":"acme_prod_7f3b2c9d4e5a6b8c9d0e1f2a3b4c5d6e"};', True),
+        # These two carry the SHAPE a deleted rule blinded -- an underscore prefix, and
+        # hyphen-separated segments with digits -- deliberately NOT with a real vendor's
+        # prefix. Written with one, this file tripped GitHub push protection: the values
+        # were synthetic, but a scanner cannot tell, and a test fixture is not a reason to
+        # teach anyone to click through that warning.
+        ("an underscore-prefixed key shape, behind a ternary",
+         'var x={apiKey:t?"free":"kx_live_4eC39HqLyjWDarjtT1zdp7dc"};', True),
+        ("a hyphen-segmented key shape, behind a ternary",
+         'var x={apiKey:t?"free":"zzqb-2345678901-2345678901-AbCdEfGhIjKlMnOp"};', True),
+    )
+    for what, src, expect in _expr_cases:
+        # bool() alone would pass a finding under the wrong key name or at the wrong
+        # offset, so check the kind and that the offset lands on the value in the source.
+        _f = detect_secrets(Unit(label="x.js", body=src, origin="local"), False)
+        got = bool(_f)
+        if got and expect:
+            # not an allowlist of kind names -- that is brittle and failed on a correct
+            # slack_token finding. A keyname: row must name a key that is actually in the
+            # source; a tier-1 row carries its pattern's own name, which is not ours to
+            # enumerate here.
+            _ok_kind = all(
+                x["detector"] == "secrets" and bool(x["kind"])
+                and (x["kind"].split(":", 1)[1].lower() in src.lower()
+                     if x["kind"].startswith("keyname:") else True)
+                for x in _f)
+            # the offset points at the opening quote, so the value begins just after it
+            _ok_off = all(x["value"][:20] in src[x["loc"]["offset"]:
+                                                 x["loc"]["offset"] + len(x["value"]) + 4]
+                          for x in _f)
+            got = _ok_kind and _ok_off
+        print("  %-34s %s" % ("expr:" + what, "OK" if got == expect else "FAIL"))
+        ok = ok and got == expect
+
+    # --- the assignment boundary. This is what makes the scan safe: `;` alone let a
+    # 400-byte window swallow a whole minified module body, which cost 95,986 findings and
+    # 11 seconds on 882 KB. Each case below is a shape that boundary got wrong.
+    for what, good in (
+        ("a comma at depth 0 ends the value",
+         assignment_extent('k:a?b:c,next:"x"', 2) == 7),
+        ("a comma inside parens does NOT",
+         assignment_extent('k:f(a,b)?"x":"y",z:1', 2) == 16),
+        ("a semicolon ends the value",
+         assignment_extent('k:a?b:c;next', 2) == 7),
+        # 14, not 13: the extent is exclusive of the terminator, and the terminator is
+        # the comma/semicolon at index 14 -- the ones at index 6 are inside a string.
+        ("a semicolon inside a string does NOT",
+         assignment_extent('k:a?"x;y":"zz",n:1', 2) == 14),
+        ("a comma inside a string does NOT",
+         assignment_extent('k:a?"x,y":"zz";n', 2) == 14),
+        ("closing the enclosing object ends it",
+         assignment_extent('{k:a?b:c}', 3) == 8),
+        ("the reach is still a hard bound",
+         assignment_extent("k:" + "a" * 900, 2) == 2 + TIER2_EXPR_REACH),
+        # Regex literals. A review found both directions of this, and nothing here
+        # covered them: a quote inside a character class opened a phantom string and ran
+        # the extent to EOF, a bracket inside one closed the depth early and lost the
+        # value. Each pair below changes exactly one character against its control.
+        ("a quote in a regex class is not a string",
+         assignment_extent('k:s.replace(/["]/g,"")?"a":"b"}', 2)
+         == assignment_extent('k:s.replace(/[q]/g,"")?"a":"b"}', 2)),
+        ("a bracket in a regex class is not a closer",
+         assignment_extent('k:/[)]/.test(s)?"a":"b"}', 2)
+         == assignment_extent('k:/[q]/.test(s)?"a":"b"}', 2)),
+        ("a brace in a regex class is not a brace",
+         assignment_extent('k:/[}]/.test(s)?"a":"b"}', 2)
+         == assignment_extent('k:/[q]/.test(s)?"a":"b"}', 2)),
+        # a SLASH inside the class: without class tracking the regex ends here and the
+        # rest of it is parsed as code. Nothing else in this list reaches that branch.
+        # A comma or semicolon inside a COMMENT is not a boundary either. Nothing else
+        # here puts one there, so both comment branches could be deleted unnoticed --
+        # and jsmap_audit reads unminified sources too, where comments are everywhere.
+        ("a comma in a block comment is not a boundary",
+         assignment_extent('k:a/*,*/?"x":"y"}', 2)
+         == assignment_extent('k:a/*q*/?"x":"y"}', 2)),
+        ("a semicolon in a block comment is not either",
+         assignment_extent('k:a/*;*/?"x":"y"}', 2)
+         == assignment_extent('k:a/*q*/?"x":"y"}', 2)),
+        ("a comma in a line comment is not a boundary",
+         assignment_extent('k:a?"x":"y"//,\n}', 2)
+         == assignment_extent('k:a?"x":"y"//q\n}', 2)),
+        ("a slash in a regex class does not end it",
+         assignment_extent('k:/[/"]/.test(s)?"a":"b"}', 2)
+         == assignment_extent('k:/[qq]/.test(s)?"a":"b"}', 2)),
+        # the controls must be the SAME LENGTH as the case, or the comparison measures
+        # the source length rather than the behaviour
+        ("an escaped slash does not end the regex",
+         assignment_extent(r'k:/a\/[,]b/.test(s)?"a":"b"}', 2)
+         == assignment_extent(r'k:/a\/[q]b/.test(s)?"a":"b"}', 2)),
+        # ...and it has to matter: a comma AFTER the escaped slash is inside the regex, so
+        # the extent must reach the closing brace at 25. Drop the escape handling and the
+        # regex ends at that slash, the comma becomes a depth-0 boundary, and this is 6.
+        # The pair above cannot see that -- both of its sources contain the escape.
+        ("...and the escape changes where the value ends",
+         assignment_extent(r'k:/a\/,b/.test(s)?"x":"y"}', 2) == 25),
+        # ...and division must still be division, or every `a/2` eats the rest.
+        # 15 is the index of the depth-0 comma in that source, counted not guessed.
+        ("a division slash is not a regex",
+         assignment_extent('k:a/2?"aa":"bb",z:1', 2) == 15),
+        # an unterminated regex must not swallow the rest: the boundary after it still
+        # applies, so this stops at the comma (index 12), not at the reach limit
+        ("an unterminated regex does not swallow the tail",
+         assignment_extent('k:a?/zz\nnext,x', 2) == 12),
+        # end to end, both directions
+        ("a quote-stripping regex attributes nothing",
+         not detect_secrets(Unit(label="x.js", origin="local", body=(
+             'var x={apiKey:s.replace(/["]/g,"")?"free":"paid"};'
+             'var z="a1b2c3d4e5f6g7h8";')), False)),
+        ("a bracket-class regex still finds the key",
+         any("acme_prod" in str(f["value"]) for f in detect_secrets(Unit(
+             label="x.js", origin="local",
+             body='var x={apiKey:/[)]/.test(s)?"f":"acme_prod_7f3b2c9d4e5a6b"};'),
+             False))),
+        # the pathology itself, end to end: comma-chained minified code with no semicolon
+        ("comma-chained minified code yields nothing",
+         not detect_secrets(Unit(label="b.js", origin="local", body=(
+             "password:a?b:c," + ",".join('h%d:"b%015x"' % (i, i) for i in range(6))
+         ) * 40), False)),
+    ):
+        print("  %-34s %s" % ("bound:" + what, "OK" if good else "FAIL"))
+        ok = ok and good
+
+    # --- what the dropped lookahead used to hide, and the duplicate dropping it creates
+    _lit_first = detect_secrets(Unit(
+        label="x.js", origin="local",
+        body='var x={apiKey:"devmodeplaceholder"||"%s"};' % _FAKE), False)
+    _direct = detect_secrets(Unit(
+        label="x.js", origin="local",
+        body='var c={apiKey:"Zq8sLm3PwRt6YvXn2KdB9HcEaJ4FgTu7"};'), False)
+    # a tier-1 pattern behind an expression, so both paths see one value. The Google
+    # fixture is used rather than a vendor key with real entropy, for the reason above.
+    _tier1 = detect_secrets(Unit(
+        label="x.js", origin="local",
+        body='var x={apiKey:t?"free":"AIzaSyB%s"};' % ("0" * 32)), False)
+    for what, good in (
+        ("a literal-first expression is scanned",
+         any(_FAKE in str(x["value"]) for x in _lit_first)),
+        ("a direct hit is reported exactly once", len(_direct) == 1),
+        ("a tier-1 token is not re-reported by name", len(_tier1) == 1),
+        ("...and keeps the more specific kind",
+         bool(_tier1) and _tier1[0]["kind"] == "google_api_key"),
+    ):
+        print("  %-34s %s" % ("dup:" + what, "OK" if good else "FAIL"))
+        ok = ok and good
+
+    # --- role-compare coverage. Requiring the compared value to be in a 32-word list made
+    # this precise and nearly useless: it dropped every application-specific privilege
+    # name. ARIA's roles are a closed set, application roles are not, so the closed set is
+    # the one to enumerate. Both directions are checked, because a suppressor with no
+    # over-suppression control is how the first version shipped.
+    def _is_guard(role):
+        return any(f["kind"] == "guard:role-compare" for f in detect_workflow(
+            Unit(label="x.js", origin="local",
+                 body='if(u.role==="%s"){fetch("/api/v2/admin/x");}' % role), False))
+
+    # The first six are application role names a 32-word allowlist dropped. The next five
+    # are values a CHARACTER class dropped after that allowlist was replaced -- a review
+    # found them by diffing against the previous release, which captured nothing and so
+    # reported them all. Both narrowings looked like precision and were lost coverage.
+    _keep = ("PartnerAdmin", "SUPER_ADMIN", "ROLE_ADMIN", "tenantAdmin", "client-admin",
+             "tenant_owner", "case_manager", "System Administrator", "org.admin",
+             "admin:billing", "admin", "viewer",
+             "admin/billing", "2fa_admin", "super admin!", "tenant(admin)",
+             "${ROLES.ADMIN}", "A" * 40)
+    _drop = ("separator", "presentation", "button", "tooltip", "gridcell", "menuitem",
+             "mark", "comment", "suggestion", "doc-chapter", "graphics-document")
+    for role in _keep:
+        good = _is_guard(role)
+        print("  %-34s %s" % ("role:keeps %r" % role, "OK" if good else "FAIL"))
+        ok = ok and good
+    for role in _drop:
+        good = not _is_guard(role)
+        print("  %-34s %s" % ("role:drops %r" % role, "OK" if good else "FAIL"))
+        ok = ok and good
+
     # --- workflow analysis: every sub-detector must SEE its planted item, and a
     # clean file must stay quiet. Plus the guard linkage, which makes a structural claim
     # and therefore has to be shown to resolve structure AND to refuse to guess.
@@ -3679,6 +4150,16 @@ def selftest(log):
         ("guard: isAdmin seen", "guard:isAdmin" in _wk),
         ("guard: hasRole seen", "guard:hasRole" in _wk),
         ("guard: role-compare seen", "guard:role-compare" in _wk),
+        # `role` is an ARIA attribute far more often than an authz field. On a real target
+        # a UI library's `.role==="separator"` was reported as a privilege guard, so the
+        # compared VALUE decides -- otherwise every Vuetify build fills this section with
+        # furniture. Both directions are checked: the ARIA value out, the privilege in.
+        ("an ARIA role is NOT a guard",
+         not any(f["kind"] == "guard:role-compare" and "presentation" in str(f["value"])
+                 for f in _wf)),
+        ("...and a privilege role still is",
+         any(f["kind"] == "guard:role-compare" and "viewer" in str(f["value"])
+             for f in _wf)),
         ("role name extracted", any(f["kind"] == "role" and f["value"] == "finance"
                                    for f in _wf)),
         ("role NOT taken out of context",
