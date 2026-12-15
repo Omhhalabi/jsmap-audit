@@ -1,0 +1,22 @@
+name: selftest
+on: [push, pull_request]
+# A fork's pull request runs this workflow; it needs nothing but the code.
+permissions:
+  contents: read
+jobs:
+  selftest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.12', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: jsmap_audit - prove every detector can see
+        run: python jsmap_audit.py --selftest
+      - name: bundle_monitor - prove the scope gates hold both ways
+        run: python bundle_monitor.py --selftest

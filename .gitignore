@@ -1,0 +1,25 @@
+# tool output -- may contain client data, never commit
+jsmap-out/
+out/
+audit/
+*-out/
+**/src/
+report.json
+report.md
+report.html
+__pycache__/
+*.pyc
+# real scope files and captures stay local
+scope.txt
+roe*.txt
+*.burp
+# default-deny every XML: a Burp export is never safe to commit, and the
+# README tells users to create one. burp*.xml missed every other name.
+*.xml
+!examples/*.xml.sample
+
+# bundle_monitor: snapshots may contain live credentials, and the config names real hosts
+bundle-monitor-state/
+bundle_monitor.config.json
+*config*.json
+!*.config.sample.json

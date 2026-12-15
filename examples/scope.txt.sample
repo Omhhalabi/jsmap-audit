@@ -1,0 +1,9 @@
+# One host per line. A bare host matches itself AND its subdomains.
+# Anything not listed here is refused -- there is no wildcard and no "allow all".
+# Required for --fetch-maps and --verify, and for any https:// target.
+
+app.example.com
+example.net
+
+# Note: suffix tricks are denied. "example.com" above does NOT match
+# "notexample.com" or "example.com.evil.net". Covered by --selftest.

@@ -1,0 +1,34 @@
+{
+  "_comment": "Copy to bundle_monitor.config.json and edit. The real config is gitignored.",
+
+  "scope": [
+    "example.com",
+    "example.net"
+  ],
+  "_scope": "Hosts whose static assets may be FETCHED. A bare host matches it AND its subdomains. Anything not listed is never touched; there is no wildcard.",
+
+  "passive_only": [
+    "partner-sso",
+    "vendor-portal"
+  ],
+  "_passive_only": "Substrings of hosts you may READ but never replay a credential at: a partner SSO endpoint, a vendor portal, anything outside your active authorization. A token found on one of these is decoded offline, reported, and marked UNKNOWN for manual review. It is never sent.",
+
+  "hosts": [
+    "app.example.com",
+    "docs.example.com",
+    "partner-sso.example.com"
+  ],
+  "_hosts": "The list to walk each run. Every entry must be covered by `scope` or the tool refuses to start.",
+
+  "state_dir": "./bundle-monitor-state",
+  "_state_dir": "Snapshots live here. THEY MAY CONTAIN LIVE CREDENTIALS -- keep this directory out of version control. The shipped .gitignore already excludes it.",
+
+  "webhook_env": "BUNDLE_MONITOR_WEBHOOK",
+  "_webhook_env": "Name of the environment variable holding the incoming-webhook URL. The URL itself is a secret and is deliberately NOT stored in this file. Any endpoint that accepts {\"text\": \"...\"} works.",
+
+  "user_agent": "bundle-monitor/1.0.0",
+  "_user_agent": "Keep it identifiable so a blue team can attribute the traffic to you.",
+
+  "throttle_seconds": 0.3,
+  "max_chunks_per_host": 300
+}
