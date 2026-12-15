@@ -22,7 +22,7 @@ Design notes that are load-bearing
 * Nothing is excluded. node_modules and vendor code are scanned and reported; they are
   ranked below first-party code, never dropped. An exclusion filter is how you lose
   the one finding that mattered.
-* Every detector is wrapped on its own. One try/except around all four means a detector
+* Every detector is wrapped on its own. One try/except around all five means a detector
   that crashes or silently matches nothing is indistinguishable from a clean target.
 * --selftest proves each detector can actually SEE a planted item, and that it does not
   fire on a clean file. Run it after every edit; a detector never proven to see is
@@ -31,19 +31,20 @@ Design notes that are load-bearing
 Network discipline
 ------------------
 Offline by default. A Burp import, or a local path, sends no packets at all. The two
-flags that generate traffic -- --fetch-maps and --verify -- both require --roe, a
-scope file of hosts you are authorized to touch, and both refuse any host not in it.
+flags that generate traffic -- --fetch-maps and --verify -- send GETs to whatever
+hosts the targets name. Nothing in the tool constrains that: you are the only control.
 
 Usage
 -----
     jsmap_audit.py app.js app.js.map                       # local pair, offline
     jsmap_audit.py "dist/**/*.js" --out ./out              # globs
     jsmap_audit.py --burp-xml sitemap.xml                  # Burp export, offline
-    jsmap_audit.py --burp-xml sitemap.xml --fetch-maps --roe scope.txt
-    jsmap_audit.py https://host/assets/index.js --roe scope.txt
+    jsmap_audit.py --burp-xml sitemap.xml --fetch-maps
+    jsmap_audit.py https://host/assets/index.js
     jsmap_audit.py --selftest                              # prove the detectors work
 
-Exit codes: 0 ok, 1 findings of interest, 2 bad usage / scope refusal, 3 selftest failed.
+Exit codes: 0 ok, 1 secrets found, 2 bad usage, 3 selftest failed, 4 a detector
+errored, 5 something was refused (neither 4 nor 5 shares 0 with a clean run).
 """
 from __future__ import annotations
 
@@ -78,58 +79,14 @@ _last_req = [0.0]
 
 
 # ----------------------------------------------------------------------------
-# scope gate
+# fetching
 # ----------------------------------------------------------------------------
-class Scope:
-    """Hosts we are allowed to send packets to.
-
-    Loaded from a file, one host per line, # comments ignored. A bare host matches
-    itself and its subdomains. Absent file == no network, by design: the tool must
-    never be one typo away from scanning out of bounds.
-    """
-
-    def __init__(self, hosts=None):
-        self.hosts = [self._norm(h) for h in (hosts or []) if h.strip()]
-
-    @staticmethod
-    def _norm(h):
-        """Normalise one entry, and refuse a glob instead of ignoring it.
-
-        "*.example.com" is the first thing most people type. It used to survive
-        normalisation with the "*" intact, so it matched no host at all and nothing said
-        so -- a scope file that looked right and gated nothing.
-        """
-        h = h.strip().lower().lstrip(".")
-        if h.startswith("*."):
-            h = h[2:]                 # a bare host already covers its subdomains
-        if "*" in h:
-            raise SystemExit("scope entries are bare hosts, not globs: %r matches nothing"
-                             % h)
-        return h
-
-    @classmethod
-    def from_file(cls, path):
-        lines = []
-        for raw in Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
-            line = raw.split("#", 1)[0].strip()
-            if line:
-                lines.append(line)
-        if not lines:
-            print("scope file %s is empty -- refusing to run with network on" % path,
-                  file=sys.stderr)
-            raise SystemExit(2)
-        return cls(lines)
-
-    def allows(self, host):
-        host = (host or "").lower().strip().rstrip(".")
-        if not host or not self.hosts:
-            return False
-        for h in self.hosts:
-            if host == h or host.endswith("." + h):
-                return True
-        return False
-
-
+# There is no scope gate. Earlier versions required --roe, a file of hosts the run was
+# allowed to touch, and refused everything else. That requirement was removed by request:
+# the operator is now the only control on what this tool is pointed at. Everything it
+# does is still a GET and still read-only, and every fetch and every failure is still
+# recorded in the report -- but nothing here will stop a typo.
+#
 # Wayback is an archive, not the target. Querying it still requires the TARGET host to
 # be in scope; the packet itself goes to archive.org.
 ARCHIVE_HOSTS = ("web.archive.org", "archive.org")
@@ -242,24 +199,13 @@ def host_of(url):
         return ""
 
 
-def fetch_in_scope(url, scope, log, notes=None):
-    """Fetch only if the URL's host is in scope. Returns body or None.
+def fetch(url, log, notes=None):
+    """GET one URL. Returns the body, or None with the reason recorded.
 
-    Every refusal and every failure is recorded in the report, not just on stderr.
-    A refused run used to be indistinguishable from a clean one in the report file.
+    Every fetch, every redirect and every failure is written to the report, not just to
+    stderr: a run that fetched nothing used to be indistinguishable from a clean one in
+    the report file. There is no host check -- see the note above.
     """
-    host = host_of(url)
-    if host not in ARCHIVE_HOSTS and not scope.allows(host):
-        msg = "SCOPE REFUSED %s (host %r not in --roe)" % (url, host)
-        log(msg)
-        REFUSALS.append(msg)
-        if notes is not None:
-            notes.append(msg)
-        return None
-    # follow=False, then re-check the hop against scope by hand. http_get defaulted to
-    # following redirects, so a 302 took the fetch to whatever host the target named: the
-    # body was fetched, analyzed and reported as though it came from the in-scope URL, and
-    # no refusal was recorded. The scope gate was advisory for any host willing to redirect.
     status, hdrs, body = http_get(url, follow=False)
     hops = 0
     while status in (301, 302, 303, 307, 308) and hops < 3:
@@ -267,21 +213,13 @@ def fetch_in_scope(url, scope, log, notes=None):
         if not loc:
             break
         nxt = urllib.parse.urljoin(url, loc)
-        nhost = host_of(nxt)
-        exempt = nhost in ARCHIVE_HOSTS and not scope.allows(nhost)
-        if nhost not in ARCHIVE_HOSTS and not scope.allows(nhost):
-            msg = ("SCOPE REFUSED redirect %s -> %s (host %r not in --roe); not followed"
-                   % (url, nxt, nhost))
-            log(msg)
-            REFUSALS.append(msg)
-            if notes is not None:
-                notes.append(msg)
-            return None
         if notes is not None:
-            # Say WHICH rule allowed it. Calling an archive host "in scope" overstated
-            # the gate, and a downgrade to http went unmentioned entirely -- in a tool
-            # whose claim is that every hop is written down truthfully.
-            why = "archive host, scope-exempt" if exempt else "host in scope"
+            # Redirects are followed, but they are not followed silently: a hop onto
+            # another host, or down from https to http, changes where the bytes came
+            # from and the report has to say so.
+            why = "same host"
+            if host_of(nxt) != host_of(url):
+                why = "NEW HOST %s" % host_of(nxt)
             if (urllib.parse.urlparse(url).scheme == "https"
                     and urllib.parse.urlparse(nxt).scheme == "http"):
                 why += "; DOWNGRADED to http"
@@ -289,6 +227,12 @@ def fetch_in_scope(url, scope, log, notes=None):
         url = nxt
         status, hdrs, body = http_get(url, follow=False)
         hops += 1
+    if hops >= 3 and status in (301, 302, 303, 307, 308):
+        msg = "redirect chain from %s exceeded 3 hops -- not followed further" % url
+        log(msg)
+        if notes is not None:
+            notes.append(msg)
+        return None
     if status != 200 or not body:
         msg = "fetch %s -> HTTP %s%s" % (url, status, " (no body)" if status == 200 else "")
         log(msg)
@@ -601,16 +545,394 @@ def detect_sinks(unit, mapped):
     return out
 
 
+# ----------------------------------------------------------------------------
+# workflow analysis
+#
+# The three detectors above find individual STRINGS. This one answers a different
+# question: what does the application do, who is allowed to do it, and what does the
+# bundle say that it should not. Four parts, reported together, exit code unchanged --
+# a workflow row is something a human reads, not a build breaker.
+# ----------------------------------------------------------------------------
+
+# A guard is a client-side privilege test. The useful finding is never the guard itself;
+# it is the endpoint INSIDE it, because the server may not repeat the check.
+GUARD_PATTERNS = (
+    ("isAdmin",         r"\bis_?[Aa]dmin\b"),
+    ("isSuperuser",     r"\bis_?[Ss]uper(?:user|admin)\b"),
+    ("isOwner",         r"\bis_?[Oo]wner\b"),
+    ("hasRole",         r"\bhas_?[Rr]ole\s*\("),
+    ("hasPermission",   r"\bhas_?[Pp]ermission\s*\("),
+    ("can()",           r"\b(?:user)?[Cc]an(?:Access|Edit|View|Delete)?\s*\("),
+    ("checkPermission", r"\bcheck_?[Pp]ermissions?\s*\("),
+    ("role-compare",    r"\.role\s*===?\s*[\"'`]"),
+    ("permissions.has", r"\b(?:permissions|scopes|roles|grants)\s*\.\s*(?:includes|has|indexOf)\s*\("),
+    ("requireAuth",     r"\brequire(?:Auth|Admin|Role|Permission)\w*\s*\("),
+)
+RE_GUARDS = tuple((kind, re.compile(pat)) for kind, pat in GUARD_PATTERNS)
+
+# Role names, taken only where the string sits in a role-ish context. A bare "admin"
+# anywhere in a bundle means nothing; "role: 'admin'" or hasRole('admin') does.
+ROLE_WORDS = (
+    "admin", "administrator", "superuser", "superadmin", "root", "owner", "manager",
+    "supervisor", "moderator", "finance", "billing", "accountant", "auditor", "compliance",
+    "support", "agent", "operator", "analyst", "editor", "author", "contributor",
+    "viewer", "readonly", "read_only", "guest", "anonymous", "staff", "employee",
+    "tenant_admin", "org_admin", "sysadmin",
+)
+RE_ROLE_CTX = re.compile(
+    r"(?:\brole\b|\broles\b|\bpermission\b|\bpermissions\b|\bscope\b|\bscopes\b|"
+    r"\bgrant\b|\bgrants\b|hasRole|has_role|checkRole|requireRole|userType|user_type|"
+    r"accountType|account_type)[^;{}\n]{0,80}?[\"'`]([A-Za-z_][A-Za-z0-9_-]{2,30})[\"'`]",
+    re.I)
+
+# Decisions the client makes that a server may not re-check.
+CLIENT_TRUST_PATTERNS = (
+    ("role-from-storage",
+     r"(?:localStorage|sessionStorage)\s*\.\s*getItem\s*\(\s*[\"'`][^\"'`]*"
+     r"(?:role|perm|admin|scope|grant|tier|plan)[^\"'`]*[\"'`]"),
+    ("role-from-token",
+     r"(?:jwt_?decode|jwtDecode|decodeToken|parseJwt)\s*\([^)]{0,60}\)\s*\.\s*"
+     r"(?:role|roles|permissions|scope|isAdmin)"),
+    ("price-math",
+     r"\b(?:total|subtotal|grandTotal|amount|price|cost|netTotal)\s*=\s*[^;\n]{0,80}?[*+]"),
+    ("discount-math",
+     r"\b(?:discount|rebate|coupon|markdown|taxRate|vatRate)\s*[=*]\s*[^;\n]{0,60}?[\d.]"),
+    ("qty-math",
+     r"\b(?:qty|quantity|unitPrice|lineTotal)\s*\*\s*"),
+    ("privilege-assign",
+     r"\bis_?[Aa]dmin\s*=\s*(?!false\b)[A-Za-z_$][\w$.]*"),
+    ("client-state-transition",
+     r"\b(?:status|state|stage|step|phase)\s*=\s*[\"'`]"
+     r"(?:approved|completed|paid|verified|active|published|confirmed)[\"'`]"),
+)
+RE_CLIENT_TRUST = tuple((k, re.compile(p)) for k, p in CLIENT_TRUST_PATTERNS)
+
+# Things in the bundle that disclose information without being credentials.
+DISCLOSURE_PATTERNS = (
+    ("email", r"\b[A-Za-z0-9._%+-]{1,64}@(?!example\.(?:com|net|org)\b)"
+              r"[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){1,3}\b"),
+    ("internal-host", r"https?://[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,3}"
+                      r"\.(?:internal|intranet|corp|local|lan|private|home|dev-int)\b"),
+    ("private-ip", r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|"
+                   r"192\.168\.\d{1,3}\.\d{1,3}|"
+                   r"172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b"),
+    ("ticket-id", r"\b[A-Z]{2,8}-\d{1,6}\b"),
+    ("debug-flag", r"\b(?:debug|verbose|devMode|dev_mode|testMode|isDev|enableLogging)"
+                   r"\s*[:=]\s*(?:true|1)\b"),
+    ("todo-comment", r"(?://|/\*)\s*(?:TODO|FIXME|HACK|XXX|BUG|NOTE)\b[^\n*]{0,120}"),
+    ("stack-path", r"\b(?:[A-Za-z]:\\\\|/(?:home|Users|var/www|opt|srv))"
+                   r"[\w\\/.-]{4,120}"),
+)
+RE_DISCLOSURE = tuple((k, re.compile(p)) for k, p in DISCLOSURE_PATTERNS)
+
+
+def detect_workflow(unit, mapped):
+    """Guards, roles, client-side trust and non-credential disclosure, per unit."""
+    out = []
+    text = unit.body
+    for kind, rx in RE_GUARDS:
+        for m in rx.finditer(text):
+            out.append({
+                "detector": "workflow", "kind": "guard:" + kind, "tier": 1,
+                "value": text[m.start():m.start() + 80],
+                "loc": _loc(unit, text, m.start(), mapped),
+            })
+    seen_roles = set()
+    for m in RE_ROLE_CTX.finditer(text):
+        word = m.group(1).lower()
+        if word in ROLE_WORDS and word not in seen_roles:
+            seen_roles.add(word)
+            out.append({
+                "detector": "workflow", "kind": "role", "tier": 1, "value": m.group(1),
+                "loc": _loc(unit, text, m.start(1), mapped),
+            })
+    for kind, rx in RE_CLIENT_TRUST:
+        for m in rx.finditer(text):
+            out.append({
+                "detector": "workflow", "kind": "client-trust:" + kind, "tier": 2,
+                "value": m.group(0)[:160],
+                "loc": _loc(unit, text, m.start(), mapped),
+            })
+    for kind, rx in RE_DISCLOSURE:
+        for m in rx.finditer(text):
+            out.append({
+                "detector": "workflow", "kind": "disclosure:" + kind, "tier": 2,
+                "value": m.group(0)[:200],
+                "loc": _loc(unit, text, m.start(), mapped),
+            })
+    return out
+
+
+# --- the brace matcher ------------------------------------------------------
+# "This endpoint is behind an admin check" is a claim about STRUCTURE, and a regex
+# cannot see structure. So walk the text and find the guarded block for real -- and
+# where minification defeats that (a ternary, a short-circuit), say PROXIMITY instead
+# of pretending. Two tiers, and the weaker one is labelled as weaker.
+# Forward only, and small. A guard guards what FOLLOWS it, and in minified code
+# everything is within a few hundred bytes of everything -- a generous window pairs every
+# guard with every call and buries the two rows that meant something.
+PROXIMITY_WINDOW = 120
+
+
+def is_assignment(text, idx):
+    """True when the token at idx is being ASSIGNED, not tested.
+
+    `var isAdmin = user.admin` matches the same pattern as `if (user.isAdmin)`. It is not
+    a guard at all, so it must be dropped rather than demoted to a proximity guess --
+    demoting it produced rows that were wrong, not merely unproven.
+    """
+    n = len(text)
+    j = idx
+    while j < n and (text[j].isalnum() or text[j] in "_$."):
+        j += 1
+    while j < n and text[j] in " \t":
+        j += 1
+    return j < n and text[j] == "=" and text[j:j + 2] not in ("==", "=>")
+
+
+def block_extent(text, idx):
+    """From a guard match at idx, return (start, end) of the block it guards, or None.
+
+    String- and comment-aware, because minified JS is full of braces inside strings.
+    Handles `if (guard) { ... }` and `if (guard) stmt;` -- a ternary or a `&&` chain
+    returns None, which is the honest answer rather than a guessed extent.
+    """
+    n = len(text)
+    i = idx
+    # Walk forward to the "{" that opens the guarded block. The guard is often nested
+    # inside the condition -- hasRole('x') sits within if(...) -- so paren depth has to
+    # be allowed to go NEGATIVE as we leave the enclosing condition, instead of stopping
+    # at the guard call's own closing bracket.
+    depth = 0
+    while i < n and i - idx < 300:
+        c = text[i]
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+        elif depth <= 0 and c in "?&|;,":
+            return None        # ternary or short-circuit: no block to match
+        elif depth <= 0 and c == "{":
+            break
+        elif c == "}":
+            return None
+        i += 1
+    if i >= n or i - idx >= 300 or text[i] != "{":
+        return None            # no block within reach: a single statement, or minified
+    start = i
+    depth = 0
+    quote = None
+    while i < n:
+        c = text[i]
+        if quote:
+            if c == "\\":
+                i += 2
+                continue
+            if c == quote:
+                quote = None
+            i += 1
+            continue
+        if c in "\"'`":
+            quote = c
+        elif c == "/" and i + 1 < n and text[i + 1] == "*":
+            j = text.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+            continue
+        elif c == "/" and i + 1 < n and text[i + 1] == "/":
+            j = text.find("\n", i + 2)
+            i = n if j < 0 else j + 1
+            continue
+        elif c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return start, i + 1
+        i += 1
+    return None                # unbalanced: do not guess
+
+
+def link_guards(units_by_label, findings):
+    """Pair endpoints with the guards whose block contains them.
+
+    CONFIRMED means the endpoint's byte offset is inside a block this function matched
+    brace for brace. PROXIMITY means a guard is within PROXIMITY_WINDOW bytes but the
+    structure could not be resolved -- a weaker claim, reported as one.
+    """
+    eps = []
+    for f in findings:
+        if f.get("detector") != "endpoints":
+            continue
+        for l in f.get("locations") or []:
+            eps.append((l.get("file"), l.get("offset"), f.get("value"), f.get("kind")))
+    guards = []
+    for f in findings:
+        if f.get("detector") != "workflow" or not str(f.get("kind", "")).startswith("guard:"):
+            continue
+        for l in f.get("locations") or []:
+            guards.append((l.get("file"), l.get("offset"), f["kind"].split(":", 1)[1]))
+
+    confirmed, proximity = [], []
+    for gfile, goff, gkind in guards:
+        unit = units_by_label.get(gfile)
+        if unit is None or goff is None:
+            continue
+        if is_assignment(unit.body, goff):
+            continue           # an assignment is not a privilege test
+        span = block_extent(unit.body, goff)
+        if span:
+            # The block resolved. Calls inside it are guarded; calls outside it are NOT
+            # guarded by this guard, and reporting them as "nearby" would be wrong rather
+            # than merely weak. Proximity is for guards whose structure is unreadable --
+            # not a second, lower-confidence guess about guards we already understand.
+            for efile, eoff, evalue, ekind in eps:
+                if efile == gfile and eoff is not None and evalue \
+                        and span[0] <= eoff < span[1]:
+                    confirmed.append({"endpoint": evalue, "endpoint_kind": ekind,
+                                      "guard": gkind, "file": gfile,
+                                      "guard_offset": goff, "endpoint_offset": eoff,
+                                      "block": [span[0], span[1]]})
+            continue
+        for efile, eoff, evalue, ekind in eps:
+            # forward only: a guard cannot guard a call that precedes it
+            if efile != gfile or eoff is None or not evalue:
+                continue
+            if goff <= eoff <= goff + PROXIMITY_WINDOW:
+                proximity.append({"endpoint": evalue, "endpoint_kind": ekind,
+                                  "guard": gkind, "file": gfile,
+                                  "distance": eoff - goff,
+                                  "why": "block structure not resolvable (ternary, "
+                                         "short-circuit, or unbalanced minified code)"})
+    # one row per (endpoint, guard); CONFIRMED wins over PROXIMITY for the same pair
+    seen = {(c["endpoint"], c["guard"], c["file"]) for c in confirmed}
+    proximity = [p for p in proximity
+                 if (p["endpoint"], p["guard"], p["file"]) not in seen]
+    return _dedupe_rows(confirmed), _dedupe_rows(proximity)
+
+
+def _dedupe_rows(rows):
+    out, seen = [], set()
+    for r in rows:
+        key = (r["endpoint"], r["guard"], r["file"])
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(r)
+    return sorted(out, key=lambda r: (r["guard"], r["endpoint"]))
+
+
+def group_flows(findings):
+    """Group routes into features by first path segment, and by recovered module dir.
+
+    Grouping only -- no arrows. Call ORDER is not in the text, so an inferred sequence
+    would be a guess, and this tool does not ship guesses as findings.
+    """
+    flows = {}
+    for f in findings:
+        if f.get("detector") != "endpoints":
+            continue
+        val = str(f.get("value") or "")
+        if not val.startswith("/"):
+            continue
+        parts = [p for p in val.split("?", 1)[0].split("/") if p]
+        if not parts:
+            continue
+        # skip a bare version prefix so /api/v2/alerts groups under "alerts"
+        key = None
+        for p in parts:
+            if p in ("api", "v1", "v2", "v3", "rest", "graphql") or re.match(r"^v\d+$", p):
+                continue
+            key = p
+            break
+        if not key or key.startswith("$") or key.startswith("{"):
+            continue
+        slot = flows.setdefault(key, {"feature": key, "routes": set(), "modules": set()})
+        slot["routes"].add(val)
+        for l in f.get("locations") or []:
+            fp = str(l.get("file") or "")
+            if l.get("mapped") and "/" in fp:
+                slot["modules"].add(fp.rsplit("/", 1)[0])
+    out = []
+    for slot in flows.values():
+        out.append({"feature": slot["feature"],
+                    "routes": sorted(slot["routes"]),
+                    "modules": sorted(slot["modules"])})
+    return sorted(out, key=lambda s: (-len(s["routes"]), s["feature"]))
+
+
+def build_workflow(units_by_label, findings):
+    """The whole section: guards linked to endpoints, flows, trust, disclosure."""
+    confirmed, proximity = link_guards(units_by_label, findings)
+    roles = sorted({str(f.get("value")) for f in findings
+                    if f.get("detector") == "workflow" and f.get("kind") == "role"})
+    trust = [f for f in findings if f.get("detector") == "workflow"
+             and str(f.get("kind", "")).startswith("client-trust:")]
+    disclosure = [f for f in findings if f.get("detector") == "workflow"
+                  and str(f.get("kind", "")).startswith("disclosure:")]
+    return {
+        "guarded_confirmed": confirmed,
+        "guarded_proximity": proximity,
+        "roles": roles,
+        "flows": group_flows(findings),
+        "client_trust": [{"kind": f["kind"].split(":", 1)[1], "value": f.get("value"),
+                          "count": f.get("count", len(f.get("locations") or [])),
+                          "first_party": f.get("first_party", True)} for f in trust],
+        "disclosure": [{"kind": f["kind"].split(":", 1)[1], "value": f.get("value"),
+                        "count": f.get("count", len(f.get("locations") or [])),
+                        "first_party": f.get("first_party", True)} for f in disclosure],
+    }
+
+
+# One planted item per workflow sub-detector. Hosts are reserved (.test / .internal is
+# allowlisted in the identity control by name) so the repo's own de-identification check
+# does not fire on its test data.
+WF_SRC = (
+    'function N(u){'
+    'if(u.isAdmin){fetch("/api/v2/admin/widgets");}'
+    'if(hasRole("finance")){fetch("/api/v2/billing/refund");}'
+    'return u.role === "viewer" ? fetch("/api/v2/widgets") : null;}'
+    'var isAdmin = window.__U__.admin;'
+    'var total = qty * unitPrice;'
+    'var rr = localStorage.getItem("user_role");'
+    'var status = "approved";'
+    'fetch("/api/v2/alerts");fetch("/api/v2/alerts/timeline");'
+    '// TODO: drop the shim before release\n'
+    'var meta = {role: "pending_review"};'        # role CONTEXT, not a role NAME
+    'var mail="ops-team@fixture.test";'
+    'var doc="see user@example.com for the docs";'  # must NOT be reported
+    'var ih="https://box.internal/api";'
+    'var ip="10.44.2.19";var tk="FIXT-4471";var dbg={debug:true};'
+)
+
+# A guard whose block is further away than the matcher will reach: a very long condition
+# with no statement terminator, ternary or short-circuit to stop on -- so the ONLY thing
+# that can stop the walk is the reach limit. Without it the matcher keeps going and
+# reports a guard relationship from an arbitrary distance.
+WF_FAR = (
+    'if(u.isAdmin'
+    + ''.join('==longComparand%02d' % i for i in range(24))
+    + '){fetch("/api/v2/faraway");}'
+)
+
+# A file with none of it. A detector that fires here is matching noise.
+WF_CLEAN = (
+    'function render(items){return items.map(function(i){'
+    'return {id:i.id,label:i.label,total:i.total};});}'
+    'export default render;'
+)
+
+
 DETECTORS = [
     ("secrets", detect_secrets),
     ("endpoints", detect_endpoints),
     ("sinks", detect_sinks),
+    ("workflow", detect_workflow),
 ]
 
 
 def run_detectors(unit, mapped, errors, log):
     """Run every detector on one unit. Each is isolated so a crash names itself and
-    the other three still run -- one try/except around all of them turns a broken
+    the others still run -- one try/except around all of them turns a broken
     detector into a clean-looking target."""
     findings = []
     for name, fn in DETECTORS:
@@ -756,7 +1078,7 @@ def map_refs(body):
             if not m.group(1).strip().startswith("data:")]
 
 
-def find_map(unit, args, scope, log, notes):
+def find_map(unit, args, log, notes):
     """Locate a source map for one JS unit. Offline paths first, network only if asked.
 
     Order: inline data URI -> sibling file on disk -> declared URL -> .js.map guess
@@ -820,7 +1142,7 @@ def find_map(unit, args, scope, log, notes):
     cands.append(guessed)
     rejected = []
     for cand in dict.fromkeys(cands):
-        body = fetch_in_scope(cand, scope, log, notes)
+        body = fetch(cand, log, notes)
         if not body:
             continue
         ok, why = looks_like_map(body)
@@ -834,10 +1156,13 @@ def find_map(unit, args, scope, log, notes):
         notes.append("%s: %s returned a non-map response (%s)" % (unit.label, cand, why))
 
     host = urllib.parse.urlparse(base).hostname or ""
-    if scope.allows(host):
+    # Wayback is queried only under --fetch-maps. It is a third party, so asking it for
+    # an archived map DISCLOSES the target URL to archive.org -- worth knowing before you
+    # point this at something sensitive.
+    if args.fetch_maps:
         for cand in dict.fromkeys(cands):
             arch = "https://web.archive.org/web/2020id_/" + cand
-            body = fetch_in_scope(arch, scope, log, notes)
+            body = fetch(arch, log, notes)
             if not body:
                 continue
             ok, why = looks_like_map(body)
@@ -1216,7 +1541,7 @@ def load_burp_xml(path, log, notes, wanted=None):
     return units
 
 
-def expand_html(unit, args, scope, log, notes):
+def expand_html(unit, args, log, notes):
     """Pull inline <script> blocks out of an HTML body, and resolve script srcs.
 
     Inline config blobs in the page head are where app keys usually live, so HTML is
@@ -1245,7 +1570,7 @@ def expand_html(unit, args, scope, log, notes):
                 notes.append("%s: script %s referenced but no base URL to resolve it"
                              % (unit.label, abs_url))
                 continue
-            body = fetch_in_scope(abs_url, scope, log, notes)
+            body = fetch(abs_url, log, notes)
             if body:
                 units.append(Unit(abs_url, body, "url", "js", abs_url))
     elif wanted:
@@ -1256,7 +1581,7 @@ def expand_html(unit, args, scope, log, notes):
     return units
 
 
-def collect(args, scope, log, notes):
+def collect(args, log, notes):
     """Build the work list from every input mode.
 
     Returns (js_units, map_units, html_units, scan) where `scan` merges pass one's
@@ -1268,11 +1593,7 @@ def collect(args, scope, log, notes):
     for target in args.targets:
         if re.match(r"^https?://", target, re.I):
             host = host_of(target)
-            if not scope.allows(host):
-                msg = "SCOPE REFUSED %s (host %r not in --roe)" % (target, host)
-                log(msg); REFUSALS.append(msg); notes.append(msg)
-                continue
-            body = fetch_in_scope(target, scope, log, notes)
+            body = fetch(target, log, notes)
             if not body:
                 continue
             path = urllib.parse.urlparse(target).path.lower()
@@ -1511,7 +1832,7 @@ def nearest_path(text, idx, window=600):
     return before[-1] if before else None
 
 
-def verify_findings(entries, units_by_label, scope, log, stamp):
+def verify_findings(entries, units_by_label, log, stamp):
     """Test each JWT against the backend it is aimed at. Sends packets, scope-gated."""
     checked = 0
     for ent in entries:
@@ -1523,8 +1844,6 @@ def verify_findings(entries, units_by_label, scope, log, stamp):
         if not host:
             ent["verify"] = {"verdict": "UNKNOWN", "why": "no URL for this file; cannot aim a probe"}
             continue
-        if not scope.allows(host):
-            ent["verify"] = {"verdict": "UNKNOWN", "why": "host %s not in --roe; not replayed" % host}
             continue
         path = nearest_path(unit.body, loc["offset"]) or "/api/"
         base = "https://%s/" % host
@@ -1700,7 +2019,7 @@ def render_md(r):
         if c["not_checked"]:
             A("")
             A("_A NOT CHECKED row means no request was made. It is not evidence that the "
-              "bundle ships no map; pass `--fetch-maps --roe` to find out._")
+              "bundle ships no map; pass `--fetch-maps` to find out._")
         A("")
         A("| bundle | hosts | map comes from | status | sources |")
         A("|---|---|---|---|---|")
@@ -1728,6 +2047,92 @@ def render_md(r):
         for n in r["notes"]:
             A("- %s" % n)
         A("")
+    w = r.get("workflow") or {}
+    if any(w.get(k) for k in ("guarded_confirmed", "guarded_proximity", "roles",
+                              "flows", "client_trust", "disclosure")):
+        A("## Application workflow")
+        A("")
+        A("_What the bundle says the application does, who may do it, and what it "
+          "discloses. Reported only -- none of this changes the exit code._")
+        A("")
+
+        if w.get("guarded_confirmed") or w.get("guarded_proximity"):
+            A("### Calls behind a client-side privilege check")
+            A("")
+            A("_The guard runs in the browser. Whether the server repeats it is the "
+              "thing to test._")
+            A("")
+            if w.get("guarded_confirmed"):
+                A("**CONFIRMED** -- the call sits inside the guard's block, matched "
+                  "brace for brace:")
+                A("")
+                A("| call | guard | file |")
+                A("|---|---|---|")
+                for g in w["guarded_confirmed"]:
+                    A("| `%s` | `%s` | %s |" % (_md_cell(g["endpoint"]),
+                                                _md_cell(g["guard"]),
+                                                _md_cell(g["file"])))
+                A("")
+            if w.get("guarded_proximity"):
+                A("**PROXIMITY ONLY** -- a guard is near the call, but the block "
+                  "structure could not be resolved, so the pairing is unproven:")
+                A("")
+                A("| call | guard | bytes apart | file |")
+                A("|---|---|---|---|")
+                for g in w["guarded_proximity"]:
+                    A("| `%s` | `%s` | %d | %s |" % (_md_cell(g["endpoint"]),
+                                                     _md_cell(g["guard"]),
+                                                     g["distance"],
+                                                     _md_cell(g["file"])))
+                A("")
+
+        if w.get("roles"):
+            A("### Roles named in the bundle (%d)" % len(w["roles"]))
+            A("")
+            A(", ".join("`%s`" % _md_cell(x) for x in w["roles"]))
+            A("")
+
+        if w.get("flows"):
+            A("### Features (%d)" % len(w["flows"]))
+            A("")
+            A("_Routes grouped by path. Call order is not in the bytes, so none is "
+              "inferred._")
+            A("")
+            for fl in w["flows"]:
+                A("- **%s** (%d route%s)" % (_md_cell(fl["feature"]), len(fl["routes"]),
+                                             "" if len(fl["routes"]) == 1 else "s"))
+                for rt in fl["routes"]:
+                    A("  - `%s`" % _md_cell(rt))
+                for md in fl["modules"]:
+                    A("  - _from_ `%s`" % _md_cell(md))
+            A("")
+
+        if w.get("client_trust"):
+            A("### Decisions made in the browser (%d)" % len(w["client_trust"]))
+            A("")
+            A("_Each is a candidate for tampering: the question is whether the server "
+              "recomputes it._")
+            A("")
+            A("| kind | code | seen |")
+            A("|---|---|---|")
+            for c in w["client_trust"]:
+                A("| %s | `%s` | %d |" % (_md_cell(c["kind"]), _md_cell(c["value"]),
+                                          c["count"]))
+            A("")
+
+        if w.get("disclosure"):
+            A("### Information disclosure (%d)" % len(w["disclosure"]))
+            A("")
+            A("_Not credentials -- see Secrets for those. These may still be personal "
+              "data, so treat this report accordingly._")
+            A("")
+            A("| kind | value | seen |")
+            A("|---|---|---|")
+            for d in w["disclosure"]:
+                A("| %s | `%s` | %d |" % (_md_cell(d["kind"]), _md_cell(d["value"]),
+                                          d["count"]))
+            A("")
+
     A("## Known limits")
     A("")
     A("- Regex-only, stdlib-only. String concatenation and computed property names are")
@@ -1789,6 +2194,82 @@ def render_html(r):
                (" %d map(s) declare a different bundle than the one applied." %
                 c["drift"]) if c["drift"] else "",
                inv_rows))
+
+    w = r.get("workflow") or {}
+    wf_html = ""
+    if any(w.get(k) for k in ("guarded_confirmed", "guarded_proximity", "roles",
+                              "flows", "client_trust", "disclosure")):
+        parts = ["<h2>Application workflow</h2>"
+                 "<p><i>What the bundle says the application does, who may do it, and "
+                 "what it discloses. Reported only &mdash; none of this changes the "
+                 "exit code.</i></p>"]
+        if w.get("guarded_confirmed"):
+            parts.append(
+                "<h3>Calls behind a client-side privilege check &mdash; CONFIRMED</h3>"
+                "<p>The call sits inside the guard's block, matched brace for brace. "
+                "The guard runs in the <i>browser</i>; whether the server repeats it is "
+                "the thing to test.</p>"
+                "<table><tr><th>call</th><th>guard</th><th>file</th></tr>%s</table>"
+                % "".join("<tr><td><code>%s</code></td><td><code>%s</code></td>"
+                          "<td>%s</td></tr>"
+                          % (e(g["endpoint"]), e(g["guard"]), e(g["file"]))
+                          for g in w["guarded_confirmed"]))
+        if w.get("guarded_proximity"):
+            parts.append(
+                "<h3 class='warn'>Calls near a guard &mdash; PROXIMITY ONLY</h3>"
+                "<p><b class='warn'>Unproven.</b> A guard is within %d bytes, but the "
+                "block structure could not be resolved (a ternary, a short-circuit, or "
+                "unbalanced minified code), so the pairing is a guess.</p>"
+                "<table><tr><th>call</th><th>guard</th><th>bytes apart</th>"
+                "<th>file</th></tr>%s</table>"
+                % (PROXIMITY_WINDOW,
+                   "".join("<tr class='vn'><td><code>%s</code></td>"
+                           "<td><code>%s</code></td><td>%d</td><td>%s</td></tr>"
+                           % (e(g["endpoint"]), e(g["guard"]), g["distance"],
+                              e(g["file"]))
+                           for g in w["guarded_proximity"])))
+        if w.get("roles"):
+            parts.append("<h3>Roles named in the bundle (%d)</h3><p>%s</p>"
+                         % (len(w["roles"]),
+                            ", ".join("<code>%s</code>" % e(x) for x in w["roles"])))
+        if w.get("flows"):
+            parts.append(
+                "<h3>Features (%d)</h3><p><i>Routes grouped by path. Call order is not "
+                "in the bytes, so none is inferred.</i></p><ul>%s</ul>"
+                % (len(w["flows"]),
+                   "".join("<li><b>%s</b> (%d)<ul>%s%s</ul></li>"
+                           % (e(fl["feature"]), len(fl["routes"]),
+                              "".join("<li><code>%s</code></li>" % e(x)
+                                      for x in fl["routes"]),
+                              "".join("<li><i>from</i> <code>%s</code></li>" % e(x)
+                                      for x in fl["modules"]))
+                           for fl in w["flows"])))
+        if w.get("client_trust"):
+            parts.append(
+                "<h3>Decisions made in the browser (%d)</h3>"
+                "<p>Each is a candidate for tampering: the question is whether the "
+                "server recomputes it.</p>"
+                "<table><tr><th>kind</th><th>code</th><th>n</th></tr>%s</table>"
+                % (len(w["client_trust"]),
+                   "".join("<tr%s><td>%s</td><td class='v'><code>%s</code></td>"
+                           "<td>%d</td></tr>"
+                           % ("" if c.get("first_party") else " class='vn'",
+                              e(c["kind"]), e(str(c["value"])[:HTML_CLIP]), c["count"])
+                           for c in w["client_trust"])))
+        if w.get("disclosure"):
+            parts.append(
+                "<h3>Information disclosure (%d)</h3>"
+                "<p>Not credentials &mdash; see Findings for those. These may still be "
+                "<b>personal data</b>, so treat this report accordingly.</p>"
+                "<table><tr><th>kind</th><th>value</th><th>n</th></tr>%s</table>"
+                % (len(w["disclosure"]),
+                   "".join("<tr%s><td>%s</td><td class='v'><code>%s</code></td>"
+                           "<td>%d</td></tr>"
+                           % ("" if d.get("first_party") else " class='vn'",
+                              e(d["kind"]), e(str(d["value"])[:HTML_CLIP]), d["count"])
+                           for d in w["disclosure"])))
+        wf_html = "".join(parts)
+
     return """<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>jsmap_audit report</title><style>
 body{font:14px/1.5 -apple-system,Segoe UI,sans-serif;margin:2rem;color:#111}
@@ -1812,12 +2293,17 @@ take a credential from.</p>
 <table><tr><th>detector</th><th>kind</th><th>value</th><th>n</th><th>locations</th>
 <th>snippets</th><th>verdict</th></tr>%s</table>
 %s
+%s
 <h2>Map coverage</h2><ul>%s</ul>
 <h2>Known limits</h2><ul>
 <li>Regex-only, stdlib-only: concatenation and computed keys are not resolved, so a
 zero result is <b>not</b> evidence that a bundle is clean.</li>
 <li>Minified-only findings carry a byte offset, not an original source location.</li>
 <li>Brotli-encoded Burp responses are skipped (brotli is not in the stdlib).</li>
+<li>The workflow section may contain <b>personal data</b> (names, email addresses) as well
+as credentials. Treat this directory accordingly.</li>
+<li>A <code>CONFIRMED</code> guard row means the call sits inside the guard's block, not
+that the guard is the only route to it.</li>
 </ul></body></html>
 """ % (
         e(m["version"]), e(m["generated"]), e(", ".join(m["inputs"]) or "none"),
@@ -1825,7 +2311,7 @@ zero result is <b>not</b> evidence that a bundle is clean.</li>
         m["recovered"], e(str(m["src_dir"] or "n/a")), e(m["network"]),
         ("<h2 class='warn'>Detector errors</h2><p>A detector that failed reported nothing. "
          "Do not read its silence as clean.</p><ul>%s</ul>" % errs) if errs else "",
-        HTML_CLIP, len(r["findings"]), "".join(rows), inv_html,
+        HTML_CLIP, len(r["findings"]), "".join(rows), inv_html, wf_html,
         notes or "<li>none</li>",
     )
 
@@ -1834,7 +2320,6 @@ zero result is <b>not</b> evidence that a bundle is clean.</li>
 # main analysis
 # ----------------------------------------------------------------------------
 def analyze(args, log):
-    scope = Scope.from_file(args.roe) if args.roe else Scope()
     needs_net = bool(args.fetch_maps or args.verify
                      or any(re.match(r"^https?://", t, re.I) for t in args.targets))
     if args.map_inventory and not args.burp_xml:
@@ -1842,17 +2327,12 @@ def analyze(args, log):
               "It is pass one of the Burp reader, so there is nothing for it to scan "
               "on local paths or URLs.", file=sys.stderr)
         raise SystemExit(2)
-    if needs_net and not args.roe:
-        print("refusing to send packets without --roe <scope file>.\n"
-              "URL targets, --fetch-maps and --verify all need one "
-              "(host per line, # comments).", file=sys.stderr)
-        raise SystemExit(2)
 
     outdir = Path(args.out)
     srcdir = outdir / "src"
     errors, notes = [], []
 
-    js, map_units, htmls, scan = collect(args, scope, log, notes)
+    js, map_units, htmls, scan = collect(args, log, notes)
 
     if args.map_inventory:
         # Pass one only: answer "which bundles ship maps" without analyzing anything.
@@ -1912,7 +2392,7 @@ def analyze(args, log):
     map_outcomes, orphan_info = {}, {}
 
     for h in htmls:
-        js.extend(expand_html(h, args, scope, log, notes))
+        js.extend(expand_html(h, args, log, notes))
 
     # Maps handed in directly. Keyed on the full path AND on the bare name, because
     # two chunks called index.js from different directories would otherwise collide
@@ -1986,7 +2466,7 @@ def analyze(args, log):
                              % (u.label, len(cands), ", ".join(c.label for c in cands)))
         if raw_map is None:
             try:
-                raw_map, how, detail = find_map(u, args, scope, log, notes)
+                raw_map, how, detail = find_map(u, args, log, notes)
             except Exception as exc:
                 # A crafted map or a hostile URL must not abort the run and discard
                 # every finding already extracted from the other bundles.
@@ -2057,7 +2537,7 @@ def analyze(args, log):
     entries = dedupe(findings)
 
     if args.verify:
-        n = verify_findings(entries, by_label, scope, log, args.stamp)
+        n = verify_findings(entries, by_label, log, args.stamp)
         log("verified %d JWT finding(s)" % n)
 
     report = {
@@ -2070,10 +2550,12 @@ def analyze(args, log):
             "units_minified": units_minified,
             "recovered": recovered,
             "src_dir": str(srcdir) if recovered else None,
-            "network": ("on (scope: %s)" % args.roe) if needs_net else "off (no packets sent)",
+            "network": "on (no scope gate -- targets as given)" if needs_net
+                       else "off (no packets sent)",
         },
         "inventory": build_inventory(map_outcomes, scan["bundles"], scan["maps"],
                                      orphan_info),
+        "workflow": build_workflow(by_label, entries),
         "findings": entries,
         "errors": errors,
         "notes": notes,
@@ -2333,19 +2815,6 @@ def selftest(log):
     # defect as a detector that cannot fire, which is what this suite exists to prevent.
     ok = ok and balanced and escaped_out
 
-    # 7. scope gate: default denies everything, loaded scope matches subdomains only
-    s = Scope(["example.com"])
-    checks = [
-        (not Scope().allows("example.com"), "empty scope denies"),
-        (s.allows("example.com"), "exact host allowed"),
-        (s.allows("api.example.com"), "subdomain allowed"),
-        (not s.allows("notexample.com"), "suffix trick denied"),
-        (not s.allows("example.com.evil.net"), "parent-prefix trick denied"),
-    ]
-    for good, what in checks:
-        print("  %-34s %s" % ("scope:" + what, "OK" if good else "FAIL"))
-        ok = ok and good
-
     # 8. the verdict oracle, with no traffic
     def _p(status, ctype="application/json", length=40, www=""):
         return {"status": status, "ctype": ctype, "length": length, "www": www}
@@ -2460,10 +2929,6 @@ def selftest(log):
         _calls.append({"url": url, "headers": dict(headers or {}), "follow": follow})
         return _replies[len(_calls) - 1]
 
-    class _AllowAll(object):
-        def allows(self, host):
-            return True
-
     class _FakeUnit(object):
         url = "https://example.test/assets/main.js"
         body = 'fetch("/api/v2/thing",{headers:{Authorization:"Bearer "+t})'
@@ -2473,8 +2938,7 @@ def selftest(log):
     _saved_get = globals()["http_get"]
     globals()["http_get"] = _fake_get
     try:
-        _n = verify_findings([_ent], {"main.js": _FakeUnit()}, _AllowAll(),
-                             lambda m: None, "123")
+        _n = verify_findings([_ent], {"main.js": _FakeUnit()}, lambda m: None, "123")
     finally:
         globals()["http_get"] = _saved_get
     _auth = [c["headers"].get("Authorization", "") for c in _calls]
@@ -2585,29 +3049,15 @@ def selftest(log):
         print("  %-34s %s" % ("http_err:" + what, "OK" if good else "FAIL"))
         ok = ok and good
 
-    # 10c. fetch_in_scope must not let a redirect carry the fetch off-scope. It called
-    # http_get(url) with the default follow=True, so a 302 to any host was followed,
-    # fetched and analyzed as though it came from the in-scope URL, with no refusal note.
-    class _RedirOpener(object):
-        def __init__(self, target):
-            self.target = target
-            self.seen = []
-
-        def open(self, req, timeout=None):
-            self.seen.append(req.full_url)
-            if req.full_url.startswith("https://good.test/start"):
-                raise urllib.error.HTTPError(
-                    req.full_url, 302, "Found",
-                    _email.message_from_string("location: %s\r\n" % self.target),
-                    io.BytesIO(b""))
-            return _FakeResp200()
-
+    # 10c. Redirects are followed now that there is no host gate, but they must be
+    # followed VISIBLY: a hop to another host or down to http changes where the bytes
+    # came from, and a chain must terminate rather than run forever.
     class _FakeResp200(object):
         status = 200
         headers = _email.message_from_string("content-type: application/javascript\r\n")
 
         def read(self, _n=None):
-            return b"var leaked=1;"
+            return b"var fetched=1;"
 
         def __enter__(self):
             return self
@@ -2615,31 +3065,45 @@ def selftest(log):
         def __exit__(self, *a):
             return False
 
-    _scope_one = Scope(["good.test"])
-    for what, target, want_body, want_fetched in (
-        ("off-scope redirect is refused, not followed",
-         "https://evil.test/payload.js", False, 1),
-        ("in-scope redirect is still followed",
-         "https://good.test/real.js", True, 2),
-    ):
-        _op = _RedirOpener(target)
-        _saved_opener = globals()["_NOREDIR"]
+    class _RedirOpener(object):
+        def __init__(self, target, loop=False):
+            self.target, self.loop, self.seen = target, loop, []
+
+        def open(self, req, timeout=None):
+            self.seen.append(req.full_url)
+            if self.loop or req.full_url.startswith("https://good.test/start"):
+                raise urllib.error.HTTPError(
+                    req.full_url, 302, "Found",
+                    _email.message_from_string("location: %s\r\n" % self.target),
+                    io.BytesIO(b""))
+            return _FakeResp200()
+
+    def _drive(target, loop=False):
+        _op = _RedirOpener(target, loop)
+        _saved = globals()["_NOREDIR"]
         globals()["_NOREDIR"] = _op
         _notes = []
-        del REFUSALS[:]
         try:
-            _got = fetch_in_scope("https://good.test/start.js", _scope_one,
-                                  lambda *a: None, _notes)
+            _got = fetch("https://good.test/start.js", lambda *a: None, _notes)
         finally:
-            globals()["_NOREDIR"] = _saved_opener
-        good = (bool(_got) == want_body) and len(_op.seen) == want_fetched
-        if not want_body:
-            # the refusal must be RECORDED, not merely a None return
-            good = good and any("SCOPE REFUSED redirect" in n for n in _notes) \
-                        and any("evil.test" in r for r in REFUSALS)
+            globals()["_NOREDIR"] = _saved
+        return _got, _notes, _op.seen
+
+    _b1, _n1, _s1 = _drive("https://other.test/payload.js")
+    _b2, _n2, _s2 = _drive("http://good.test/down.js")
+    _b3, _n3, _s3 = _drive("https://good.test/loop.js", loop=True)
+    for what, good in (
+        ("a hop to another host is followed", bool(_b1)),
+        ("...and the new host is NAMED in the report",
+         any("NEW HOST other.test" in n for n in _n1)),
+        ("an https->http downgrade is followed", bool(_b2)),
+        ("...and the downgrade is recorded",
+         any("DOWNGRADED to http" in n for n in _n2)),
+        ("a redirect loop terminates", _b3 is None and len(_s3) <= 4),
+        ("...and says why", any("exceeded 3 hops" in n for n in _n3)),
+    ):
         print("  %-34s %s" % ("redir:" + what[:28], "OK" if good else "FAIL"))
         ok = ok and good
-    del REFUSALS[:]
 
     # 11. Burp site map: pass one, dedupe, twins, drift, and the NOT CHECKED row.
     # Every row type the inventory can emit is planted here. The point of the fixture is
@@ -2955,10 +3419,14 @@ def selftest(log):
         "api.example.invalid", "example.com", "example.net", "example.org",
         "api.example.com", "docs.example.com", "app.example.com",
         "partner-sso.example.com", "cdn.example.com",
-        # Deliberately attacker-shaped, for the scope suffix-trick checks. They must
-        # share a TLD with example.com or they would not test the trick at all. Listed
-        # by name so a human has signed off on each, rather than matched by a pattern.
-        "notexample.com", "example.com.evil.net", "a.evil.net", "a.example.com",
+        "a.example.com", "other.test",
+        # workflow fixtures: the disclosure detector has to find an internal-looking
+        # host, so its planted item is one. Named here so a human has signed it off.
+        "box.internal", "fixture.test",
+        # bundle_monitor keeps its own scope (a list in its JSON config, not --roe), so
+        # its suffix-trick fixtures are still live. Attacker-shaped on purpose, and they
+        # must share a TLD with example.com or they would not test the trick.
+        "notexample.com", "a.evil.net",
     ))
     RESERVED_SUFFIX = (".test", ".invalid", ".example", ".localhost", ".local")
     NOT_A_HOST = ("py", "js", "json", "md", "html", "xml", "map", "yml", "txt", "sample",
@@ -3041,7 +3509,7 @@ def selftest(log):
 
         class _A(object):
             fetch_maps = False
-        _raw, _how, _det = find_map(_u, _A(), Scope(), lambda *a: None, _n)
+        _raw, _how, _det = find_map(_u, _A(), lambda *a: None, _n)
         _escaped = _raw is not None and "TOP SECRET" in (_raw or "")
         _refused_note = any("REFUSED" in x and "outside" in x for x in _n)
         # it must still find the legitimate sibling, or the fix broke the feature
@@ -3200,19 +3668,133 @@ def selftest(log):
                           "OK" if _benign_ok else "FAIL"))
     ok = ok and _benign_ok
 
-    # a glob in a scope file must be refused or normalised, never silently match nothing
-    _glob_ok = Scope(["*.example.com"]).allows("api.example.com")
-    try:
-        Scope(["ex*ample.com"])
-        _glob_refused = False
-    except SystemExit:
-        _glob_refused = True
+    # --- workflow analysis: every sub-detector must SEE its planted item, and a
+    # clean file must stay quiet. Plus the guard linkage, which makes a structural claim
+    # and therefore has to be shown to resolve structure AND to refuse to guess.
+    _wu = Unit(label="wf.js", body=WF_SRC, origin="local")
+    _wf = detect_workflow(_wu, False)
+    _wk = [f["kind"] for f in _wf]
+
     for what, good in (
-        ("*.host is normalised, not ignored", _glob_ok),
-        ("a mid-string glob is refused loudly", _glob_refused),
-        ("a bare host still works", Scope(["example.com"]).allows("a.example.com")),
+        ("guard: isAdmin seen", "guard:isAdmin" in _wk),
+        ("guard: hasRole seen", "guard:hasRole" in _wk),
+        ("guard: role-compare seen", "guard:role-compare" in _wk),
+        ("role name extracted", any(f["kind"] == "role" and f["value"] == "finance"
+                                   for f in _wf)),
+        ("role NOT taken out of context",
+         not any(f["kind"] == "role" and f["value"] == "approved" for f in _wf)),
+        # in a role CONTEXT but not a role NAME: the context regex matches, the word
+        # list is what rejects it. Without this the word list could be deleted unnoticed.
+        ("a non-role word in a role context is rejected",
+         not any(f["kind"] == "role" and f["value"] == "pending_review" for f in _wf)),
+        ("the example.com address is not reported as disclosure",
+         not any(f["kind"] == "disclosure:email" and "example.com" in str(f["value"])
+                 for f in _wf)),
+        ("client-trust: price math", "client-trust:price-math" in _wk),
+        ("client-trust: role from storage", "client-trust:role-from-storage" in _wk),
+        ("client-trust: privilege assign", "client-trust:privilege-assign" in _wk),
+        ("client-trust: state transition", "client-trust:client-state-transition" in _wk),
+        ("disclosure: email", "disclosure:email" in _wk),
+        ("disclosure: internal host", "disclosure:internal-host" in _wk),
+        ("disclosure: private ip", "disclosure:private-ip" in _wk),
+        ("disclosure: ticket id", "disclosure:ticket-id" in _wk),
+        ("disclosure: debug flag", "disclosure:debug-flag" in _wk),
+        ("disclosure: todo comment", "disclosure:todo-comment" in _wk),
+        # inlined on purpose: bound to a variable, a mutation could stub the result
+        # and the control would pass without the detector ever seeing the clean file.
+        ("clean file stays quiet",
+         detect_workflow(Unit(label="clean.js", body=WF_CLEAN, origin="local"),
+                         False) == []),
+        ("...and the clean file is real code, not empty",
+         len(WF_CLEAN) > 80 and "function" in WF_CLEAN),
     ):
-        print("  %-34s %s" % ("scopeglob:" + what, "OK" if good else "FAIL"))
+        print("  %-34s %s" % ("wf:" + what, "OK" if good else "FAIL"))
+        ok = ok and good
+
+    # the brace matcher: it must resolve a real block, and refuse to guess otherwise
+    _bx = WF_SRC.index("u.isAdmin")
+    _span = block_extent(WF_SRC, _bx)
+    _tern = WF_SRC.index("u.role ===")
+    _assign = WF_SRC.index("var isAdmin =") + 4
+    for what, good in (
+        ("resolves a real guarded block", bool(_span)),
+        ("...and the block holds its call",
+         bool(_span) and "/api/v2/admin/widgets" in WF_SRC[_span[0]:_span[1]]),
+        ("...and stops at the closing brace",
+         bool(_span) and "billing/refund" not in WF_SRC[_span[0]:_span[1]]),
+        ("a nested guard inside if(...) still resolves",
+         bool(block_extent(WF_SRC, WF_SRC.index('hasRole("finance")')))),
+        ("a ternary resolves to nothing, not a guess",
+         block_extent(WF_SRC, _tern) is None),
+        ("an assignment is not a guard at all", is_assignment(WF_SRC, _assign)),
+        ("a test is not read as an assignment", not is_assignment(WF_SRC, _bx)),
+        ("a far-off block is out of reach, not claimed",
+         block_extent(WF_FAR, WF_FAR.index("u.isAdmin")) is None),
+        ("a brace inside a string does not end the block",
+         block_extent('if(x){var s="}";fetch("/a");}', 3) is not None
+         and '/a' in WF_SRC[:0] + 'if(x){var s="}";fetch("/a");}'[
+             block_extent('if(x){var s="}";fetch("/a");}', 3)[0]:
+             block_extent('if(x){var s="}";fetch("/a");}', 3)[1]]),
+    ):
+        print("  %-34s %s" % ("brace:" + what, "OK" if good else "FAIL"))
+        ok = ok and good
+
+    # the linkage itself, end to end
+    _wall = dedupe(_wf + detect_endpoints(_wu, False))
+    _wconf, _wprox = link_guards({"wf.js": _wu}, _wall)
+    _conf_pairs = {(g["guard"], g["endpoint"]) for g in _wconf}
+    _prox_pairs = {(g["guard"], g["endpoint"]) for g in _wprox}
+    for what, good in (
+        ("admin call is CONFIRMED",
+         ("isAdmin", "/api/v2/admin/widgets") in _conf_pairs),
+        ("nested-guard call is CONFIRMED",
+         ("hasRole", "/api/v2/billing/refund") in _conf_pairs),
+        ("the ternary call is PROXIMITY, not CONFIRMED",
+         ("role-compare", "/api/v2/widgets") in _prox_pairs
+         and ("role-compare", "/api/v2/widgets") not in _conf_pairs),
+        ("an unguarded call appears in NEITHER tier",
+         not any(ep == "/api/v2/alerts/timeline" for _, ep in _conf_pairs | _prox_pairs)),
+        ("a resolved guard emits no proximity rows",
+         not any(g == "isAdmin" for g, _ in _prox_pairs)),
+        ("proximity is forward-only",
+         all(g["distance"] >= 0 for g in _wprox)),
+    ):
+        print("  %-34s %s" % ("link:" + what, "OK" if good else "FAIL"))
+        ok = ok and good
+
+    # An assignment with a call RIGHT AFTER it must still produce no rows. Without a
+    # call inside the proximity window, deleting the assignment check changed nothing and
+    # the mutation survived -- the fixture, not the code, was the weak part.
+    _au = Unit(label="a.js", body='var isAdmin=u.x;fetch("/api/v2/close");', origin="local")
+    _aall = dedupe(detect_workflow(_au, False) + detect_endpoints(_au, False))
+    _ac, _ap = link_guards({"a.js": _au}, _aall)
+    print("  %-34s %s" % ("link:an assignment yields no rows",
+                          "OK" if not _ac and not _ap else "FAIL"))
+    ok = ok and not _ac and not _ap
+
+    # and the detector has to be REGISTERED, not merely defined: the checks above call
+    # detect_workflow directly, so removing it from DETECTORS changed nothing.
+    _reg = [n for n, _ in DETECTORS]
+    _e2e = run_detectors(_wu, False, [], lambda *a: None)
+    for what, good in (
+        ("workflow is in DETECTORS", "workflow" in _reg),
+        ("...and a full run emits its findings",
+         any(f.get("detector") == "workflow" for f in _e2e)),
+    ):
+        print("  %-34s %s" % ("link:" + what, "OK" if good else "FAIL"))
+        ok = ok and good
+
+    # flows: grouped, and deliberately without inferred order
+    _flows = {f["feature"]: f for f in group_flows(_wall)}
+    for what, good in (
+        ("routes group by feature", "alerts" in _flows and "admin" in _flows),
+        ("a feature lists all its routes",
+         len(_flows.get("alerts", {}).get("routes", [])) == 2),
+        ("the version prefix is not a feature", "v2" not in _flows and "api" not in _flows),
+        ("no order is inferred", all("order" not in f and "sequence" not in f
+                                     for f in _flows.values())),
+    ):
+        print("  %-34s %s" % ("flow:" + what, "OK" if good else "FAIL"))
         ok = ok and good
 
     _own = Path(__file__).resolve()
@@ -3309,21 +3891,22 @@ def build_parser():
         prog="jsmap_audit",
         description="Analyze JavaScript bundles and source maps: recover sources, "
                     "inventory endpoints, extract secrets, locate DOM-XSS sinks.",
-        epilog="Offline by default. --fetch-maps and --verify send packets and require --roe.",
+        epilog="Offline by default. --fetch-maps and --verify send packets; nothing "
+               "constrains which hosts, so check your targets before you run them.",
     )
     p.add_argument("targets", nargs="*", help="local files, globs, or https:// URLs")
     p.add_argument("--burp-xml", action="append", metavar="FILE",
                    help="Burp 'Save item(s)' XML export; repeatable. Bodies included, no refetch.")
-    p.add_argument("--roe", metavar="FILE",
-                   help="scope file, one host per line (# comments). Required for any network.")
     p.add_argument("--map-inventory", action="store_true",
                    help="Burp exports only: stop after pass one and report WHERE the maps "
                         "are, with no analysis. O(items) memory, so it works on an export "
                         "too large to analyze whole.")
     p.add_argument("--fetch-maps", action="store_true",
-                   help="hunt for missing maps: declared URL, .js.map guess, Wayback. Needs --roe.")
+                   help="hunt for missing maps: declared URL, .js.map guess, Wayback "
+                        "(which discloses the target URL to archive.org).")
     p.add_argument("--verify", action="store_true",
-                   help="test found JWTs against the backend (LIVE/DEAD oracle). Needs --roe.")
+                   help="test found JWTs against the backend they are aimed at "
+                        "(LIVE/DEAD oracle). Sends the credential to that host.")
     p.add_argument("--out", default="jsmap-out", metavar="DIR",
                    help="output directory (default: ./jsmap-out)")
     p.add_argument("--quiet", action="store_true", help="suppress progress lines")
@@ -3364,12 +3947,11 @@ def main(argv=None):
               % len(report["errors"]))
     print("\nreports: %s" % Path(args.out).resolve())
     if REFUSALS and not m["units"]:
-        print("\nnothing was analyzed: every target was refused by the scope gate.",
+        print("\nnothing was analyzed: every target failed or was refused.",
               file=sys.stderr)
         return 2
     if REFUSALS:
-        print("  %d target(s) refused by the scope gate -- listed in the report."
-              % len(REFUSALS))
+        print("  %d refusal(s) -- listed in the report." % len(REFUSALS))
     code = exit_code_for(report, REFUSALS)
     if code == 4:
         print("\n%d detector error(s) -- this run did NOT clear the target."

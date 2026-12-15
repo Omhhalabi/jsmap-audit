@@ -107,7 +107,7 @@ def load_config(path):
                  "List the hosts whose assets you are authorized to fetch.")
     if not cfg["hosts"]:
         _refuse("config has an empty `hosts`: nothing to monitor.")
-    unscoped = [h for h in cfg["hosts"] if not ja.Scope(cfg["scope"]).allows(h)]
+    unscoped = [h for h in cfg["hosts"] if not Scope(cfg["scope"]).allows(h)]
     if unscoped:
         _refuse("these `hosts` are not covered by `scope`, which is almost certainly a "
                  "mistake: %s"% ", ".join(unscoped))
@@ -138,7 +138,7 @@ def discover_chunks(host, scope, cfg, log, notes):
     name thousands of chunks and the walk never ends.
     """
     base = "https://%s/" % host
-    body = ja.fetch_in_scope(base, scope, log, notes)
+    body = fetch_in_scope(base, scope, log, notes)
     if body is None:
         return []
 
@@ -155,7 +155,7 @@ def discover_chunks(host, scope, cfg, log, notes):
         if url in seen:
             continue
         seen.add(url)
-        chunk = ja.fetch_in_scope(url, scope, log, notes)
+        chunk = fetch_in_scope(url, scope, log, notes)
         if chunk is None:
             continue
         found.append((url, chunk))
@@ -219,6 +219,75 @@ def diff_findings(prev, cur, host):
         "tier1": len([f for f in cur if f.get("tier") == 1]),
         "tier1_new": len([f for f in new if f.get("tier") == 1]),
     }}
+
+
+# ----------------------------------------------------------------------------
+# scope gate
+#
+# jsmap_audit dropped its --roe requirement, so this class lives here now: the monitor is
+# its only remaining user. It keeps the gate because this tool REPLAYS CREDENTIALS at the
+# hosts it finds them on, and a typo in `hosts` would spray a found JWT at a stranger.
+# ----------------------------------------------------------------------------
+class Scope:
+    """Hosts we are allowed to send packets to.
+
+    Loaded from a file, one host per line, # comments ignored. A bare host matches
+    itself and its subdomains. Absent file == no network, by design: the tool must
+    never be one typo away from scanning out of bounds.
+    """
+
+    def __init__(self, hosts=None):
+        self.hosts = [self._norm(h) for h in (hosts or []) if h.strip()]
+
+    @staticmethod
+    def _norm(h):
+        """Normalise one entry, and refuse a glob instead of ignoring it.
+
+        "*.example.com" is the first thing most people type. It used to survive
+        normalisation with the "*" intact, so it matched no host at all and nothing said
+        so -- a scope file that looked right and gated nothing.
+        """
+        h = h.strip().lower().lstrip(".")
+        if h.startswith("*."):
+            h = h[2:]                 # a bare host already covers its subdomains
+        if "*" in h:
+            raise SystemExit("scope entries are bare hosts, not globs: %r matches nothing"
+                             % h)
+        return h
+
+    @classmethod
+    def from_file(cls, path):
+        lines = []
+        for raw in Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw.split("#", 1)[0].strip()
+            if line:
+                lines.append(line)
+        if not lines:
+            print("scope file %s is empty -- refusing to run with network on" % path,
+                  file=sys.stderr)
+            raise SystemExit(2)
+        return cls(lines)
+
+    def allows(self, host):
+        host = (host or "").lower().strip().rstrip(".")
+        if not host or not self.hosts:
+            return False
+        for h in self.hosts:
+            if host == h or host.endswith("." + h):
+                return True
+        return False
+
+
+def fetch_in_scope(url, scope, log, notes=None):
+    """GET only if the URL's host is in scope. Returns the body, or None, recorded."""
+    host = ja.host_of(url)
+    if not scope.allows(host):
+        msg = "SCOPE REFUSED %s (host %r not in scope)" % (url, host)
+        log(msg)
+        if notes is not None:
+            notes.append(msg)
+        return None
+    return ja.fetch(url, log, notes)
 
 
 # ----------------------------------------------------------------------------
@@ -381,7 +450,21 @@ def selftest(log):
     # scope gates
     cfg = {"scope": ["example.com"], "passive_only": ["partner-sso"],
            "hosts": [], "max_chunks_per_host": 10}
-    s = ja.Scope(cfg["scope"])
+    # The import surface. This monitor borrows a dozen names from jsmap_audit, and the
+    # selftest exercises only some of them -- when jsmap_audit dropped Scope, four call
+    # sites broke and three were in paths the suite never reaches, so it still said PASS.
+    # Check every ja.* name this file mentions actually exists.
+    import re as _re
+    _src = Path(__file__).resolve().read_text(encoding="utf-8", errors="replace")
+    _missing = sorted({n for n in set(_re.findall(r"\bja\.([A-Za-z_][A-Za-z_0-9]*)", _src))
+                       if not hasattr(ja, n)})
+    print("  %-34s %s" % ("import:every ja.* name resolves",
+                          "OK" if not _missing else "FAIL"))
+    for _m in _missing:
+        print("     jsmap_audit has no %r" % _m)
+    ok = ok and not _missing
+
+    s = Scope(cfg["scope"])
     check("in-scope host allowed", s.allows("app.example.com"))
     check("out-of-scope denied", not s.allows("example.net"))
     check("suffix trick denied", not s.allows("notexample.com"))
@@ -512,7 +595,7 @@ def main(argv=None):
     cfg = load_config(args.config)
     ja.THROTTLE_S = float(cfg["throttle_seconds"])
     ja.USER_AGENT = cfg["user_agent"]
-    scope = ja.Scope(cfg["scope"])
+    scope = Scope(cfg["scope"])
     hosts = [args.host.lower()] if args.host else [h.lower() for h in cfg["hosts"]]
     if args.host and not scope.allows(args.host):
         print("%s is not in the config's scope: refusing." % args.host, file=sys.stderr)

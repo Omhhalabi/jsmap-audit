@@ -4,9 +4,11 @@ Analyze JavaScript bundles and their source maps. One file, stdlib only, no depe
 
 > **Authorized testing only.** Using this against systems you do not own or have written
 > permission to test is likely illegal where you are. You are responsible for holding that
-> permission before you pass `--roe` (`jsmap_audit`) or list a host in `scope`
-> (`bundle_monitor`), and the authors accept no liability for how you use it. Note that
-> `--fetch-maps` may disclose the target URL to `web.archive.org`.
+> permission before you point it at anything. **`jsmap_audit` has no scope gate**: it
+> fetches whatever host your targets name, so you are the only control on where its
+> packets go. `bundle_monitor` does still have one (the `scope` list in its config).
+> The authors accept no liability for how you use it. Note that `--fetch-maps` may
+> disclose the target URL to `web.archive.org`.
 
 Point it at local files, live URLs, or a **Burp Suite export**, and it will:
 
@@ -40,7 +42,7 @@ Python 3.11+ is what CI proves (3.11, 3.12 and 3.13). The code uses no syntax or
 ## Usage
 
 ```sh
-python3 jsmap_audit.py [targets ...] [--burp-xml FILE] [--roe FILE] [options]
+python3 jsmap_audit.py [targets ...] [--burp-xml FILE] [options]
 ```
 
 `targets` are local file paths, globs, or `https://` URLs, mixed freely in one run.
@@ -49,14 +51,13 @@ python3 jsmap_audit.py [targets ...] [--burp-xml FILE] [--roe FILE] [options]
 |---|---|
 | `--burp-xml FILE` | Read a Burp *Save item(s)* XML export. Repeatable. |
 | `--map-inventory` | Burp exports only: stop after pass one and report **where the maps are**, with no analysis. O(items) memory. |
-| `--roe FILE` | Scope file, one host per line, `#` comments. **Required for any network.** |
-| `--fetch-maps` | Hunt for maps that are not shipped. Needs `--roe`. |
-| `--verify` | Test found JWTs against the backend. Needs `--roe`. |
+| `--fetch-maps` | Hunt for maps that are not shipped. Sends GETs, including one to `web.archive.org`. |
+| `--verify` | Test found JWTs against the backend they are aimed at. Sends the credential to that host. |
 | `--out DIR` | Output directory, default `./jsmap-out`. |
 | `--quiet` | Suppress progress lines on stderr. |
 | `--selftest` | Prove every detector sees a planted item, then exit. |
 
-Exit codes: `0` clean, `1` secrets found, `2` bad usage or scope refusal, `3` selftest failed.
+Exit codes: `0` clean, `1` secrets found, `2` bad usage, `3` selftest failed, `4` a detector errored, `5` something was refused.
 
 On Windows use `py -3 jsmap_audit.py ...`. To run it as `./jsmap_audit.py`, `chmod +x` it first.
 
@@ -118,7 +119,7 @@ whole, or when the question is only "which of these bundles has a map, and where
 ### A Burp export, then go and fetch the missing maps
 
 ```sh
-python3 jsmap_audit.py --burp-xml sitemap.xml --fetch-maps --roe scope.txt --out ./audit
+python3 jsmap_audit.py --burp-xml sitemap.xml --fetch-maps --out ./audit
 ```
 
 A Burp export rarely contains `.map` files, because you never browse them. This is the only
@@ -127,10 +128,10 @@ reason to add network to a Burp run.
 ### A live page: resolve its scripts, recover its sources
 
 ```sh
-python3 jsmap_audit.py https://app.example.com/ --fetch-maps --roe scope.txt --out ./audit
+python3 jsmap_audit.py https://app.example.com/ --fetch-maps --out ./audit
 ```
 
-Give it the HTML page and it resolves `<script src>` and `modulepreload` itself. `scope.txt`:
+Give it the HTML page and it resolves `<script src>` and `modulepreload` itself.
 
 ```
 # one host per line; a bare host matches it AND its subdomains
@@ -140,7 +141,7 @@ app.example.com
 ### Test whether a found JWT actually works
 
 ```sh
-python3 jsmap_audit.py --burp-xml sitemap.xml --verify --roe scope.txt --out ./audit
+python3 jsmap_audit.py --burp-xml sitemap.xml --verify --out ./audit
 ```
 
 Four read-only GETs per token — bogus path, target with no token, target with the token, target with a same-shape wrong token —
@@ -152,10 +153,10 @@ another host.
 ```sh
 python3 jsmap_audit.py "dist/**/*.js" https://app.example.com/assets/index.js \
     --burp-xml sitemap.xml --burp-xml history.xml \
-    --roe scope.txt --fetch-maps --out ./audit
+    --fetch-maps --out ./audit
 ```
 
-Local paths skip the scope gate; URLs go through it. One report covers the lot, deduped.
+Local paths send nothing; URLs are fetched as given. One report covers the lot, deduped.
 
 ## Reading the output
 
@@ -200,7 +201,7 @@ apiBase = https://api.example.invalid/v2
 /graphql
 ```
 
-**Read this one on every run** — it is what was *not* analyzed. Scope refusals, fetch
+**Read this one on every run** — it is what was *not* analyzed. Refusals, fetch
 failures, missing files, undecodable Burp items, bodies that failed to decompress, maps
 never found, and scripts referenced but skipped all land here:
 
@@ -227,7 +228,7 @@ python3 jsmap_audit.py --burp-xml sitemap.xml --out ./audit --quiet
 case $? in
   0) echo "no secrets found" ;;
   1) echo "secrets found - see audit/report.md" ; exit 1 ;;
-  2) echo "bad usage or everything refused by the scope gate" ; exit 2 ;;
+  2) echo "bad usage, or every target failed" ; exit 2 ;;
   3) echo "SELFTEST FAILED - do not trust any result" ; exit 3 ;;
 esac
 ```
@@ -258,7 +259,7 @@ generalised from went blind for months precisely because it carried a second, dr
 of the same regexes and nobody re-ran a control over it. One corpus, one selftest, two front
 ends — a third copy would drift the same way.
 
-### Two scope gates, deliberately different
+### `bundle_monitor` keeps a scope gate
 
 | Gate | Meaning |
 |---|---|
@@ -319,6 +320,68 @@ Three more things the table carries:
   key: two services on one host serve different bundles at the same path, and keying on the
   host alone silently discards one of them.
 
+## Application workflow
+
+The three detectors above find individual **strings**. This section answers a different
+question: what does the application *do*, who is allowed to do it, and what does the
+bundle give away. It runs on the same bodies, offline, and **changes no exit code** —
+every row here is for a human to read.
+
+### Calls behind a client-side privilege check
+
+The useful finding is never the guard. It is the call *inside* the guard, because the
+browser's check says nothing about whether the server repeats it.
+
+```
+| call                      | guard   | file   |
+|---------------------------|---------|--------|
+| `/api/v2/admin/widgets`   | isAdmin | app.js |
+| `/api/v2/billing/refund`  | hasRole | app.js |
+```
+
+"Inside" is a claim about **structure**, and a regex cannot see structure, so there are
+two tiers and the weaker one says so:
+
+| tier | what it means |
+|---|---|
+| `CONFIRMED` | The call's byte offset is inside a block matched **brace for brace** from the guard, skipping braces that live inside strings and comments. |
+| `PROXIMITY ONLY` | A guard is within 120 bytes *before* the call, but the block could not be resolved — a ternary, a `&&` chain, or minified code the matcher will not guess at. The pairing is unproven and labelled as such. |
+
+Three things it deliberately does **not** do. A guard whose block *did* resolve emits no
+proximity rows at all: a call outside that block is not guarded by it, so reporting it as
+"nearby" would be wrong rather than merely weak. Proximity is forward-only, because a
+guard cannot guard a call that precedes it. And `var isAdmin = user.admin` is dropped
+entirely rather than demoted — an assignment is not a privilege test, and demoting it
+produced rows that were false, not uncertain.
+
+### Features
+
+Routes grouped by path segment, and by module directory when a source map recovered real
+filenames. **Grouping only.** Call order is not in the bytes, so an arrow between two
+routes would be a guess, and this tool does not ship guesses as findings.
+
+```
+- alerts (3 routes)
+  - /api/v2/alerts
+  - /api/v2/alerts/{id}
+  - /api/v2/alerts/{id}/timeline
+  - from src/features/alerts
+```
+
+### Decisions made in the browser
+
+Totals and prices computed in JS, a role read from `localStorage` or a JWT claim, a
+quantity multiplied by a unit price, a status set to `approved` client-side. Each is a
+candidate for tampering; the question each one poses is whether the server recomputes it.
+
+### Information disclosure
+
+Internal hostnames, email addresses, RFC1918 addresses, ticket IDs, debug flags, `TODO`
+and `FIXME` comments, and absolute filesystem paths from stack traces. Not credentials —
+those are in Findings — but **often personal data**, which means `report.json` can now
+carry names and addresses as well as the secrets it already held. Treat the output
+directory accordingly.
+
 ## Working from Burp
 
 Burp Community has no REST API and cannot save a project file, so the export is the whole hand-off — and it is the better input anyway, because it carries the response bodies you already fetched.
@@ -329,7 +392,7 @@ Burp Community has no REST API and cannot save a project file, so the export is 
 
 Every `.js` body Burp saw is analyzed with **no refetch and no new packets**. Inline `<script>` blocks are pulled out of HTML items too — a config blob in the page head is where app keys usually live. Images, fonts and CSS are skipped.
 
-A Burp export rarely contains the `.map` files, because you never browse those — that is exactly what the inventory is for. It derives the candidate URL for every bundle (from the bundle's own `sourceMappingURL`, or the conventional `<bundle>.js.map` sibling when the build stripped that comment) and lists it as `NOT CHECKED`. Add `--fetch-maps --roe scope.txt` to go get them, or `--map-inventory` to see the list without sending anything.
+A Burp export rarely contains the `.map` files, because you never browse those — that is exactly what the inventory is for. It derives the candidate URL for every bundle (from the bundle's own `sourceMappingURL`, or the conventional `<bundle>.js.map` sibling when the build stripped that comment) and lists it as `NOT CHECKED`. Add `--fetch-maps` to go get them, or `--map-inventory` to see the list without sending anything.
 
 Site map and Proxy history exports use the same `<item>` schema, so one flag reads both. The reader makes two passes: the first streams the file and builds the inventory holding no bodies, which is why it works on an export larger than memory; the second re-streams and keeps one body per `(host, path)`.
 
@@ -337,22 +400,16 @@ Site map and Proxy history exports use the same `<item>` schema, so one flag rea
 
 **Offline by default.** A local path or a Burp import sends nothing.
 
-The two flags that generate traffic — `--fetch-maps` and `--verify` — both require `--roe`, and both refuse any host not in it (one exception: `web.archive.org` / `archive.org`, which `--fetch-maps` may query for an archived copy of a map; a redirect to those hosts is followed too, and labelled as the exemption rather than as in-scope):
+**There is no scope gate.** Earlier versions required `--roe`, a file of hosts the run was allowed to touch, and refused every other host. That requirement was removed: the two flags that generate traffic — `--fetch-maps` and `--verify` — now send GETs to whatever hosts your targets name, and nothing in the tool will stop a typo. What it still does is tell you where the packets went:
 
-```
-# scope.txt
-app.example.com          # matches app.example.com and *.app.example.com
-example.net
-```
-
-With no `--roe`, a URL target is refused rather than fetched. The scope gate is covered by `--selftest`, including the suffix tricks (`notexample.com`, `example.com.evil.net`).
+Redirects are followed, but never silently: a hop onto a different host is recorded as `NEW HOST <name>`, and an `https` → `http` downgrade as `DOWNGRADED to http`. A chain stops after three hops and says so. All of that is covered by `--selftest`.
 
 One caveat worth knowing before you use `--fetch-maps`: its last resort is to look for an
 archived copy of the bundle, which means the **target URL** is sent to `web.archive.org`.
-The target host still has to be in your scope file, but the request itself goes to a third
+The request itself goes to a third
 party, and that URL may name an internal host. Omit `--fetch-maps` if that is not acceptable.
 
-`--verify` replays a found JWT, so it is opt-in and scope-gated separately from map fetching. Four read-only GETs per token — a bogus path, the target path with no token, the target path with the token, and the target path with a same-shape token that is certainly invalid — then it diffs them. The fourth is the control that makes a refusal mean anything: if the server answers a known-bad credential exactly as it answers the real one, it never evaluated either, and the verdict is `UNTESTED` rather than `REJECTED`:
+`--verify` replays a found JWT at the host it is aimed at, so it is opt-in and separate from map fetching. Four read-only GETs per token — a bogus path, the target path with no token, the target path with the token, and the target path with a same-shape token that is certainly invalid — then it diffs them. The fourth is the control that makes a refusal mean anything: if the server answers a known-bad credential exactly as it answers the real one, it never evaluated either, and the verdict is `UNTESTED` rather than `REJECTED`:
 
 | Verdict | Means |
 |---|---|
@@ -373,7 +430,7 @@ The three controls are not optional. A bare `200` on an SPA host, or on an endpo
 
 Both bodies, always. When a map is recovered, the **shipped bundle is scanned as well as the recovered sources**, never instead of them — a key inlined at build time by DefinePlugin or `import.meta.env` exists only in the bytes that shipped and appears in no `sourcesContent` entry. Scanning only the recovered sources made the tool blinder the better the target's build hygiene was.
 
-Every silence is written down. Scope refusals, fetch failures, missing input files, skipped directories, undecodable Burp items, bodies that failed to decompress, maps that were never found, and scripts referenced but not analyzed all appear in the report — not only on stderr. A refused run must not be indistinguishable from a clean one.
+Every silence is written down. Refusals, fetch failures, missing input files, skipped directories, undecodable Burp items, bodies that failed to decompress, maps that were never found, and scripts referenced but not analyzed all appear in the report — not only on stderr. A refused run must not be indistinguishable from a clean one.
 
 Deduped, never truncated. One secret in 40 chunks is one entry listing all 40 locations. Values are shortened for display in the HTML only; `report.json` holds them up to an 8 KB cap, and that is the copy to take a credential from.
 
@@ -386,6 +443,9 @@ Read these before you call a bundle clean.
 - **Minified-only findings** carry a byte offset and a line within the minified file, not an original source location.
 - **Brotli and zstd** responses in a Burp export are reported as unanalyzed — neither is in the Python standard library. A body that fails to decompress is reported too, rather than analyzed as mojibake.
 - **Nothing is excluded.** `node_modules` and vendor code are scanned and reported; they are ranked below first-party code and greyed in the HTML, never dropped. An exclusion filter is how you lose the one finding that mattered.
+- **Guard linkage reads structure, not semantics.** A `CONFIRMED` row means the call is inside the guard's block — not that the guard is the only way to reach it. A call also reachable by an unguarded path is still reported as guarded.
+- **Feature grouping is by path segment.** Two unrelated features sharing a prefix group together, and one feature split across prefixes appears twice.
+- **The workflow section can contain personal data.** Email addresses and names reach `report.json` alongside the credentials it already held.
 
 ## Why the selftest matters
 
@@ -404,7 +464,6 @@ $ jsmap_audit.py --selftest
   escaped-json-blob-recovered        OK (shipped form: 1 secret hits, de-escaped: 3)
   build-inlined-needs-shipped-body   OK (recovered source: 0 secrets, shipped body: 3)
   md-fence-cannot-be-escaped         OK
-  scope:parent-prefix trick denied   OK
   oracle:dead key                    OK
 selftest: PASS
 ```
@@ -464,7 +523,7 @@ The tool parses files a target controls, so a few properties are tested rather t
 
 ## Scope and intent
 
-For use on systems you are authorized to test. `jsmap_audit`'s network paths are opt-in, scope-gated and read-only: `GET` requests only, no writes, and the default mode sends no packets at all. `bundle_monitor` differs in two ways worth knowing before you schedule it: it `POST`s its summary to the webhook URL you configure, and it replays the JWTs it finds against hosts in its `scope` unless you pass `--no-validate`.
+For use on systems you are authorized to test. `jsmap_audit`'s network paths are opt-in and read-only — `GET` requests only, no writes, and the default mode sends no packets at all — but they are **not** scope-gated: the tool fetches whatever host you name and offers no second opinion about it. `bundle_monitor` differs in two ways worth knowing before you schedule it: it `POST`s its summary to the webhook URL you configure, and it replays the JWTs it finds against hosts in its `scope` unless you pass `--no-validate`.
 
 ## Licence
 
