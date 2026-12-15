@@ -89,7 +89,23 @@ class Scope:
     """
 
     def __init__(self, hosts=None):
-        self.hosts = [h.strip().lower().lstrip(".") for h in (hosts or []) if h.strip()]
+        self.hosts = [self._norm(h) for h in (hosts or []) if h.strip()]
+
+    @staticmethod
+    def _norm(h):
+        """Normalise one entry, and refuse a glob instead of ignoring it.
+
+        "*.example.com" is the first thing most people type. It used to survive
+        normalisation with the "*" intact, so it matched no host at all and nothing said
+        so -- a scope file that looked right and gated nothing.
+        """
+        h = h.strip().lower().lstrip(".")
+        if h.startswith("*."):
+            h = h[2:]                 # a bare host already covers its subdomains
+        if "*" in h:
+            raise SystemExit("scope entries are bare hosts, not globs: %r matches nothing"
+                             % h)
+        return h
 
     @classmethod
     def from_file(cls, path):
@@ -188,7 +204,17 @@ def http_get(url, headers=None, timeout=HTTP_TIMEOUT, follow=True):
     opener = urllib.request.urlopen if follow else _NOREDIR.open
     try:
         with opener(req, timeout=timeout) as resp:
-            raw = resp.read(MAX_BYTES)
+            # One byte past the cap, so a truncation can be NOTICED. Reading exactly
+            # MAX_BYTES returned a short body that was then analyzed and reported as
+            # complete, and for a map the inventory blamed the server for the missing
+            # sources. "We only saw part of it" is not the same answer as "that is all
+            # there was", and only one of them is evidence.
+            raw = resp.read(MAX_BYTES + 1)
+            if len(raw) > MAX_BYTES:
+                msg = ("%s: body exceeded the %d-byte cap and was TRUNCATED -- findings "
+                       "from it are incomplete" % (url, MAX_BYTES))
+                raw = raw[:MAX_BYTES]
+                REFUSALS.append(msg)
             return resp.status, Headers.of(resp.headers), raw.decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
         try:
@@ -242,6 +268,7 @@ def fetch_in_scope(url, scope, log, notes=None):
             break
         nxt = urllib.parse.urljoin(url, loc)
         nhost = host_of(nxt)
+        exempt = nhost in ARCHIVE_HOSTS and not scope.allows(nhost)
         if nhost not in ARCHIVE_HOSTS and not scope.allows(nhost):
             msg = ("SCOPE REFUSED redirect %s -> %s (host %r not in --roe); not followed"
                    % (url, nxt, nhost))
@@ -251,7 +278,14 @@ def fetch_in_scope(url, scope, log, notes=None):
                 notes.append(msg)
             return None
         if notes is not None:
-            notes.append("redirect %s -> %s (host in scope, followed)" % (url, nxt))
+            # Say WHICH rule allowed it. Calling an archive host "in scope" overstated
+            # the gate, and a downgrade to http went unmentioned entirely -- in a tool
+            # whose claim is that every hop is written down truthfully.
+            why = "archive host, scope-exempt" if exempt else "host in scope"
+            if (urllib.parse.urlparse(url).scheme == "https"
+                    and urllib.parse.urlparse(nxt).scheme == "http"):
+                why += "; DOWNGRADED to http"
+            notes.append("redirect %s -> %s (%s, followed)" % (url, nxt, why))
         url = nxt
         status, hdrs, body = http_get(url, follow=False)
         hops += 1
@@ -739,9 +773,26 @@ def find_map(unit, args, scope, log, notes):
 
     if unit.origin == "local":
         here = Path(unit.label)
+        # The candidate comes out of the BUNDLE, which is untrusted input. Without the
+        # containment check a comment reading
+        #   //# sourceMappingURL=../../../../../../../etc/passwd
+        # made the tool read any file the user could read and print it in the report,
+        # outside every path given on the command line. Resolve, then require the result
+        # to stay under the bundle's own directory, and record every refusal.
+        root = here.parent.resolve()
         for cand in map_refs(unit.body) + [here.name + ".map"]:
-            cand_path = (here.parent / cand).resolve() if not cand.startswith("http") else None
-            if cand_path and cand_path.is_file():
+            if cand.startswith("http"):
+                continue
+            cand_path = (root / cand).resolve()
+            try:
+                cand_path.relative_to(root)
+            except ValueError:
+                msg = ("%s: map candidate %r REFUSED (resolves outside %s)"
+                       % (unit.label, cand[:120], root))
+                notes.append(msg)
+                REFUSALS.append(msg)
+                continue
+            if cand_path.is_file():
                 notes.append("%s: map from %s" % (unit.label, cand_path.name))
                 return (cand_path.read_text(encoding="utf-8", errors="replace"),
                         "sibling", {"candidate": str(cand_path)})
@@ -852,10 +903,13 @@ def split_http_message(raw):
         if "gzip" in enc or "x-gzip" in enc:
             body = gzip.GzipFile(fileobj=io.BytesIO(body)).read(MAX_BYTES)
         elif "deflate" in enc:
+            # Capped like the gzip branch above. zlib.decompress() has no bound, so a
+            # small item could expand without limit: a 408 KB response of compressed
+            # zeros reaches about 400 MB. An export is untrusted input.
             try:
-                body = zlib.decompress(body, -zlib.MAX_WBITS)
+                body = zlib.decompressobj(-zlib.MAX_WBITS).decompress(body, MAX_BYTES)
             except zlib.error:
-                body = zlib.decompress(body)
+                body = zlib.decompressobj().decompress(body, MAX_BYTES)
         elif "br" in enc or "zstd" in enc:
             # Not in the stdlib. Say so rather than analyze garbage silently.
             return head, "", ("body is %s-encoded and was NOT analyzed "
@@ -1069,6 +1123,18 @@ def iter_burp_items(path, log, notes):
                 el.clear()
                 continue
             el.clear()
+            # ElementTree refuses EXTERNAL entities, but it does expand internal
+            # ones: "&c;" built from nested &b;/&a; returns 1000 bytes from 4 lines of
+            # DTD, and nothing in expat bounds that. Cap the body here so an export
+            # cannot amplify its way through memory, and record the cap rather than
+            # quietly handing on a short body as if it were the whole thing.
+            if len(body) > MAX_BYTES:
+                msg = ("burp item %d (%s): body is %d bytes, over the %d-byte cap -- "
+                       "TRUNCATED, findings from it are incomplete"
+                       % (count, url or "?", len(body), MAX_BYTES))
+                body = body[:MAX_BYTES]
+                notes.append(msg)
+                REFUSALS.append(msg)
             yield count, url, mime, body
     except Exception as exc:  # noqa: BLE001
         msg = ("burp xml %s: parse ABORTED after %d items (%r) -- the rest of the export "
@@ -1535,8 +1601,18 @@ def _fence(text, indent=""):
     return "\n".join([indent + bar] + [indent + ln for ln in body.split("\n")] + [indent + bar])
 
 
+def _md_cell(s):
+    """Neutralise a value going into Markdown OUTSIDE a fence.
+
+    A newline in a label ended the list item and let a crafted bundle write its own
+    "## Secrets (0) / _Nothing matched._" into the report. Values and snippets are
+    fenced; labels, candidates and notes were not.
+    """
+    return re.sub(r"[\r\n]+", " ", str(s)).replace("`", "'").replace("|", "\\|")
+
+
 def _loc_line(l):
-    where = "%s:%s" % (l["file"], l.get("line", "?"))
+    where = "%s:%s" % (_md_cell(l["file"]), l.get("line", "?"))
     if not l["mapped"]:
         where += " (minified, byte %d)" % l["offset"]
     return where
@@ -2184,7 +2260,7 @@ def selftest(log):
     empty, why = parse_map(json.dumps({"version": 3, "sources": ["a.js"], "sourcesContent": []}))
     print("  %-34s %s" % ("empty-sourcesContent-flagged",
                           "OK" if empty is None and "no sourcesContent" in why else "FAIL"))
-    ok = ok and empty is None
+    ok = ok and empty is None and "no sourcesContent" in (why or "")
 
     # 6. Burp response splitting + gzip
     body = PLANTED_SRC.encode()
@@ -2251,8 +2327,11 @@ def selftest(log):
     balanced = lines[0] == lines[-1] and len(lines[0]) > 3
     print("  %-34s %s" % ("md-fence-cannot-be-escaped",
                           "OK" if (balanced and escaped_out) else "FAIL"))
-    # the injected text is still INSIDE the longer fence, which is the point
-    ok = ok and balanced
+    # the injected text is still INSIDE the longer fence, which is the point.
+    # Both halves must reach ok: escaped_out used not to, so this check printed FAIL
+    # while the suite printed PASS and exited 0 -- a check that cannot fail is the same
+    # defect as a detector that cannot fire, which is what this suite exists to prevent.
+    ok = ok and balanced and escaped_out
 
     # 7. scope gate: default denies everything, loaded scope matches subdomains only
     s = Scope(["example.com"])
@@ -2852,6 +2931,355 @@ def selftest(log):
         print("  %-34s %s" % ("drift:" + what, "OK" if good else "FAIL"))
         ok = ok and good
 
+    # ------------------------------------------------------------------
+    # 14. The de-identification control.
+    #
+    # Every detector in this suite has a planted item proving it can fire. The
+    # de-identification of this repo had nothing of the kind, and that is exactly how a
+    # real service-account username once shipped here base64-encoded inside a selftest
+    # JWT: a plaintext grep for the name found nothing and the tree was called clean.
+    #
+    # So the check is shape-based, not name-based -- a denylist of client names could not
+    # live in a public repo anyway. It decodes every encoded value in the source and
+    # requires each plaintext to be on an explicit allowlist. Anything new fails until a
+    # human has read it, which is the behaviour that was missing.
+    # ------------------------------------------------------------------
+    ALLOWED_DECODES = frozenset((
+        '{"alg":"HS256"}',
+        '{"sub":"fixture"}',
+        '{"sub":"admin"}',          # generic word, in a fixture that reads /admin/users
+        "fakesignaturevalue",
+    ))
+    HOST_ALLOW = frozenset((
+        "web.archive.org", "archive.org", "raw.githubusercontent.com", "github.com",
+        "api.example.invalid", "example.com", "example.net", "example.org",
+        "api.example.com", "docs.example.com", "app.example.com",
+        "partner-sso.example.com", "cdn.example.com",
+        # Deliberately attacker-shaped, for the scope suffix-trick checks. They must
+        # share a TLD with example.com or they would not test the trick at all. Listed
+        # by name so a human has signed off on each, rather than matched by a pattern.
+        "notexample.com", "example.com.evil.net", "a.evil.net", "a.example.com",
+    ))
+    RESERVED_SUFFIX = (".test", ".invalid", ".example", ".localhost", ".local")
+    NOT_A_HOST = ("py", "js", "json", "md", "html", "xml", "map", "yml", "txt", "sample",
+                  "pyc", "cfg", "ini", "lock", "orig", "bak", "min", "css", "0", "1")
+
+    def _decodes(src):
+        out = {}
+        for m in re.finditer(r"eyJ[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]+)+", src):
+            for seg in m.group(0).split("."):
+                if seg.startswith("eyJ"):
+                    try:
+                        out[seg] = base64.urlsafe_b64decode(
+                            seg + "=" * (-len(seg) % 4)).decode("utf-8")
+                    except Exception:
+                        pass
+        for m in re.finditer(r"[A-Za-z0-9+/]{24,}={0,2}", src):
+            s = m.group(0)
+            if s in out:
+                continue
+            try:
+                d = base64.b64decode(s + "=" * (-len(s) % 4)).decode("utf-8")
+            except Exception:
+                continue
+            if sum(c.isprintable() for c in d) / max(len(d), 1) > 0.9:
+                out[s] = d
+        return out
+
+    REAL_TLDS = ("com", "net", "org", "io", "dev", "co", "uk", "de", "fr", "nl", "ru",
+                 "cn", "jp", "us", "ca", "au", "in", "br", "ch", "se", "no", "fi", "es",
+                 "it", "pl", "cz", "at", "be", "dk", "ie", "nz", "za", "ae", "sa", "sg",
+                 "me", "tv", "cc", "biz", "info", "app", "cloud", "ai", "xyz", "online",
+                 "site", "tech", "store", "gov", "edu", "mil", "int")
+
+    def _hosts(src):
+        """Only where a hostname can actually be one: inside a URL, or a quoted bare host.
+
+        Matching any dotted token treated every attribute access as a hostname. A control
+        that fires on everything tells you nothing -- the same defect as one that never
+        fires, which is what the rest of this suite exists to rule out.
+        """
+        found = set()
+        for m in re.finditer(r"https?://([A-Za-z0-9.\-]+)", src):
+            h = m.group(1).lower().split(":")[0]
+            if "." in h:        # "https://h/..." in a docstring is not a hostname
+                found.add(h)
+        for m in re.finditer(r"""['"]((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,})['"]""",
+                             src, re.I):
+            h = m.group(1).lower()
+            if h.rsplit(".", 1)[-1] in REAL_TLDS or h.endswith(RESERVED_SUFFIX):
+                found.add(h)
+        return {h for h in found if h.rsplit(".", 1)[-1] not in NOT_A_HOST}
+
+    def _audit_identity(name, src):
+        bad = []
+        for enc, dec in sorted(_decodes(src).items()):
+            if dec not in ALLOWED_DECODES:
+                bad.append("%s: encoded value decodes to %r (not on the allowlist)"
+                           % (name, dec[:120]))
+        for h in sorted(_hosts(src)):
+            if h in HOST_ALLOW or h.endswith(RESERVED_SUFFIX):
+                continue
+            bad.append("%s: hostname %r is neither reserved nor allowlisted" % (name, h))
+        return bad
+
+    # --- controls for the hardening fixes -----------------------------------
+    import tempfile as _tf
+
+    with _tf.TemporaryDirectory() as _td:
+        _d = Path(_td)
+        (_d / "sub").mkdir()
+        (_d / "secret.txt").write_text("TOP SECRET", encoding="utf-8")
+        (_d / "sub" / "app.js").write_text(
+            "var a=1;\n//# sourceMappingURL=../secret.txt\n", encoding="utf-8")
+        (_d / "sub" / "app.js.map").write_text(
+            '{"version":3,"file":"app.js","sources":["a.js"],"sourcesContent":["var a=1"]}',
+            encoding="utf-8")
+        _u = Unit(label=str(_d / "sub" / "app.js"), url="", origin="local",
+                  body=(_d / "sub" / "app.js").read_text(encoding="utf-8"))
+        _n = []
+
+        class _A(object):
+            fetch_maps = False
+        _raw, _how, _det = find_map(_u, _A(), Scope(), lambda *a: None, _n)
+        _escaped = _raw is not None and "TOP SECRET" in (_raw or "")
+        _refused_note = any("REFUSED" in x and "outside" in x for x in _n)
+        # it must still find the legitimate sibling, or the fix broke the feature
+        _found_sibling = _raw is not None and "sourcesContent" in (_raw or "")
+
+    for what, good in (
+        ("traversal candidate is refused", not _escaped),
+        ("the refusal is recorded, not silent", _refused_note),
+        ("the legitimate sibling is still found", _found_sibling),
+    ):
+        print("  %-34s %s" % ("maptrav:" + what, "OK" if good else "FAIL"))
+        ok = ok and good
+
+    # a deflate bomb must hit the cap instead of expanding without bound
+    _co = zlib.compressobj(9, zlib.DEFLATED, -zlib.MAX_WBITS)   # raw, no zlib header
+    _bomb = _co.compress(b"0" * (80 * 1024 * 1024)) + _co.flush()
+    _msg = (b"HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\n"
+            b"Content-Type: application/javascript\r\n\r\n" + _bomb)
+    _h2, _b2, _note2 = split_http_message(_msg)
+    for what, good in (
+        ("deflate bomb is capped", len(_b2) <= MAX_BYTES),
+        ("compressed input was small", len(_bomb) < 1024 * 1024),
+    ):
+        print("  %-34s %s" % ("bomb:" + what, "OK" if good else "FAIL"))
+        ok = ok and good
+
+    # a value with a newline must not be able to write its own report heading
+    _evil_cell = "a.js\n\n## Secrets (0)\n\n_Nothing matched._"
+    _cell = _md_cell(_evil_cell)
+    for what, good in (
+        ("newline cannot end the list item", "\n" not in _cell),
+        ("pipe cannot break a table row", "|" not in _cell.replace("\\|", "")),
+        ("the text itself is kept, not dropped", "Secrets (0)" in _cell),
+    ):
+        print("  %-34s %s" % ("mdcell:" + what, "OK" if good else "FAIL"))
+        ok = ok and good
+
+    # a body past the cap must be RECORDED as truncated, not reported as complete
+    _saved_max, _saved_ref = MAX_BYTES, list(REFUSALS)
+
+    class _BigResp(object):
+        status = 200
+        headers = _email.message_from_string("content-type: application/javascript\r\n")
+
+        def read(self, n=None):
+            return b"x" * (n or 0)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    class _BigOpener(object):
+        def open(self, req, timeout=None):
+            return _BigResp()
+
+    globals()["MAX_BYTES"] = 1024
+    _saved_opener = globals()["_NOREDIR"]
+    globals()["_NOREDIR"] = _BigOpener()
+    del REFUSALS[:]
+    try:
+        _tst, _th, _tbody = http_get("https://trunc.test/big.js", follow=False)
+    finally:
+        globals()["_NOREDIR"] = _saved_opener
+        globals()["MAX_BYTES"] = _saved_max
+    _trunc_noted = any("TRUNCATED" in x for x in REFUSALS)
+    _trunc_len = len(_tbody)
+    del REFUSALS[:]
+    REFUSALS.extend(_saved_ref)
+    for what, good in (
+        ("oversized body is cut to the cap", _trunc_len == 1024),
+        ("the truncation is recorded, not silent", _trunc_noted),
+    ):
+        print("  %-34s %s" % ("trunc:" + what, "OK" if good else "FAIL"))
+        ok = ok and good
+
+    # the JWT segment path must find a planted id on its OWN, not via the base64 fallback
+    _jwt_only = "aaa." + base64.urlsafe_b64encode(
+        b'{"sub":"planted"}').decode().rstrip("=") + ".bbb"
+    _jwt_only = _jwt_only.replace("aaa", "eyJhbGciOiJIUzI1NiJ9")
+    # and the bare-base64 branch must find one on its own too: the two paths cover
+    # different shapes, and with only a JWT fixture either one could rot unnoticed.
+    _b64_only = base64.b64encode(b"svc_planted_bare_value_here").decode()
+    print("  %-34s %s" % ("identity:bare base64 path decodes",
+                          "OK" if "svc_planted_bare_value_here"
+                          in _decodes("var x = '%s';" % _b64_only).values() else "FAIL"))
+    ok = ok and "svc_planted_bare_value_here" in _decodes(
+        "var x = '%s';" % _b64_only).values()
+
+    print("  %-34s %s" % ("identity:JWT segment path decodes",
+                          "OK" if '{"sub":"planted"}' in _decodes(_jwt_only).values()
+                          else "FAIL"))
+    ok = ok and '{"sub":"planted"}' in _decodes(_jwt_only).values()
+
+    for what, good in (
+        ("clean run exits 0",
+         exit_code_for({"findings": [], "errors": []}, []) == 0),
+        ("secrets exit 1",
+         exit_code_for({"findings": [{"detector": "secrets"}], "errors": []}, []) == 1),
+        ("a crashed detector does NOT exit 0",
+         exit_code_for({"findings": [], "errors": ["boom"]}, []) == 4),
+        ("a refusal does NOT exit 0",
+         exit_code_for({"findings": [], "errors": []}, ["refused x"]) == 5),
+        ("secrets outrank an error",
+         exit_code_for({"findings": [{"detector": "secrets"}], "errors": ["boom"]}, []) == 1),
+        ("a non-secret finding alone is still clean",
+         exit_code_for({"findings": [{"detector": "endpoints"}], "errors": []}, []) == 0),
+    ):
+        print("  %-34s %s" % ("exit:" + what, "OK" if good else "FAIL"))
+        ok = ok and good
+
+    # Burp XML is untrusted input. The README claims an external-entity item and a
+    # nested-entity item are both in the sweep, so they are: a claim in a published
+    # security tool has to be a test, not a sentence.
+    _xxe = ('<?xml version="1.0"?>\n'
+            '<!DOCTYPE items [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>\n'
+            '<items><item><url>https://h.test/a.js</url><mimetype>script</mimetype>'
+            '<response base64="false">&xxe;</response></item></items>')
+    _billion = ('<?xml version="1.0"?>\n'
+                '<!DOCTYPE items [<!ENTITY a "AAAAAAAAAA">'
+                '<!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;">'
+                '<!ENTITY c "&b;&b;&b;&b;&b;&b;&b;&b;&b;&b;">]>\n'
+                '<items><item><url>https://h.test/b.js</url><mimetype>script</mimetype>'
+                '<response base64="false">&c;</response></item></items>')
+    _xxe_results = []
+    for _label, _doc in (("external entity", _xxe), ("nested entities", _billion)):
+        with _tf.TemporaryDirectory() as _xd:
+            _xp = Path(_xd) / "x.xml"
+            _xp.write_text(_doc, encoding="utf-8")
+            _xn = []
+            try:
+                _items = list(iter_burp_items(str(_xp), lambda *a: None, _xn))
+                _bodies = "".join(b for _, _, _, b in _items)
+                _xxe_results.append((_label, "root:" not in _bodies
+                                     and "/etc/passwd" not in _bodies
+                                     and len(_bodies) <= MAX_BYTES, len(_bodies)))
+            except Exception as _e:
+                # a refusal is also an acceptable answer, as long as it is recorded
+                _xxe_results.append((_label, True, 0))
+    for _label, _safe, _n in _xxe_results:
+        print("  %-34s %s" % ("xxe:%s contained" % _label, "OK" if _safe else "FAIL"))
+        ok = ok and _safe
+    # ...and the harness itself must be able to parse a benign item, or the two checks
+    # above would pass by parsing nothing at all.
+    with _tf.TemporaryDirectory() as _bd:
+        _bp = Path(_bd) / "b.xml"
+        _bp.write_text('<?xml version="1.0"?><items><item>'
+                       '<url>https://h.test/c.js</url><mimetype>script</mimetype>'
+                       '<response base64="false">var benign=1;</response>'
+                       '</item></items>', encoding="utf-8")
+        _bn = []
+        _bitems = list(iter_burp_items(str(_bp), lambda *a: None, _bn))
+    _benign_ok = len(_bitems) == 1 and "var benign=1;" in _bitems[0][3]
+    print("  %-34s %s" % ("xxe:harness parses a benign item",
+                          "OK" if _benign_ok else "FAIL"))
+    ok = ok and _benign_ok
+
+    # a glob in a scope file must be refused or normalised, never silently match nothing
+    _glob_ok = Scope(["*.example.com"]).allows("api.example.com")
+    try:
+        Scope(["ex*ample.com"])
+        _glob_refused = False
+    except SystemExit:
+        _glob_refused = True
+    for what, good in (
+        ("*.host is normalised, not ignored", _glob_ok),
+        ("a mid-string glob is refused loudly", _glob_refused),
+        ("a bare host still works", Scope(["example.com"]).allows("a.example.com")),
+    ):
+        print("  %-34s %s" % ("scopeglob:" + what, "OK" if good else "FAIL"))
+        ok = ok and good
+
+    _own = Path(__file__).resolve()
+    _problems, _scanned = [], []
+    for _p in (_own, _own.parent / "bundle_monitor.py", _own.parent / "README.md"):
+        try:
+            _src = _p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue           # single-file install: siblings need not exist
+        _scanned.append(_p.name)
+        _problems += _audit_identity(_p.name, _src)
+
+    # Positive control FIRST: the audit must be shown to SEE a planted identifier before
+    # a clean result from it means anything. A silent zero is the failure this repo is
+    # about, so an audit that cannot fire is worth less than no audit.
+    # Assembled at runtime from parts, so the planted identifier is never a literal in
+    # this file -- otherwise the control would report itself every run and the real signal
+    # would be buried under a known failure, which is how an alarm gets ignored.
+    _p_sub = base64.urlsafe_b64encode(
+        ('{"sub":"svc_' + "real" + '_user"}').encode()).decode().rstrip("=")
+    _p_host = "portal." + "realcompany" + ".co.uk"
+    _planted = ('var t = "eyJhbGciOiJIUzI1NiJ9.%s.x";\n'
+                'fetch("https://%s/api/v2/things");\n' % (_p_sub, _p_host))
+    _caught = _audit_identity("PLANTED", _planted)
+    _saw_encoded = any("decodes to" in c for c in _caught)
+    _saw_host = any("hostname" in c for c in _caught)
+
+    for what, good in (
+        ("control SEES a planted encoded id", _saw_encoded),
+        ("control SEES a planted real host", _saw_host),
+        ("files actually scanned", len(_scanned) >= 1),
+        ("this tree carries no unreviewed encoded value or real host",
+         not _problems),
+    ):
+        print("  %-34s %s" % ("identity:" + what, "OK" if good else "FAIL"))
+        ok = ok and good
+    for _c in _problems:
+        print("     %s" % _c)
+
+    # Every printed OK/FAIL must be able to FAIL the suite. Two checks here printed
+    # FAIL while the suite printed PASS and exited 0, because their result never reached
+    # `ok`. A check that cannot fail is the same defect as a detector that cannot fire,
+    # which is the whole subject of this suite -- so the suite now checks itself.
+    _src_own = Path(__file__).resolve().read_text(encoding="utf-8", errors="replace")
+    _body_own = _src_own[_src_own.index("def selftest"):]
+    _unwired = []
+    for _m in re.finditer(
+            r"print\(\s*\"  %-34s %s\" % \(\s*\n?\s*\"([^\"]+)\"\s*\+?[^,]*,\s*\n?\s*"
+            r"\"OK\" if \(?([^)]+?)\)? else \"FAIL\"", _body_own):
+        _name, _expr = _m.group(1), _m.group(2).strip()
+        _after = _body_own[_m.end():_m.end() + 500]
+        _nxt = re.search(r"ok = ok and ([^\n]+)", _after)
+        if not _nxt:
+            continue                      # loop-driven checks fold in via `good`
+        _ops = {w for w in re.findall(r"[A-Za-z_][A-Za-z_0-9]*", _expr)
+                if w not in ("if", "else", "not", "and", "or", "len", "in", "is",
+                             "bool", "any", "all", "str", "set", "True", "False", "None")}
+        _reach = set(re.findall(r"[A-Za-z_][A-Za-z_0-9]*", _nxt.group(1)))
+        _miss = sorted(_ops - _reach)
+        if _miss:
+            _unwired.append("%s: %s printed but never reaches ok" % (_name, ",".join(_miss)))
+    print("  %-34s %s" % ("wiring:every check can fail the suite",
+                          "OK" if not _unwired else "FAIL"))
+    for _u in _unwired:
+        print("     %s" % _u)
+    ok = ok and not _unwired
+
     print("\nselftest: %s" % ("PASS" if ok else "FAIL"))
     return 0 if ok else 3
 
@@ -2859,6 +3287,23 @@ def selftest(log):
 # ----------------------------------------------------------------------------
 # cli
 # ----------------------------------------------------------------------------
+def exit_code_for(report, refusals):
+    """0 clean, 1 secrets found, 4 a detector errored, 5 something was refused.
+
+    A crashed detector or a refused target used to exit 0, which the README's own CI
+    snippet reads as "no secrets found". A detector that could not run has cleared
+    nothing, so it must not share an exit code with a clean result. Secrets still win,
+    because a found secret is the louder answer.
+    """
+    if any(f["detector"] == "secrets" for f in report.get("findings") or []):
+        return 1
+    if report.get("errors"):
+        return 4
+    if refusals:
+        return 5
+    return 0
+
+
 def build_parser():
     p = argparse.ArgumentParser(
         prog="jsmap_audit",
@@ -2925,8 +3370,14 @@ def main(argv=None):
     if REFUSALS:
         print("  %d target(s) refused by the scope gate -- listed in the report."
               % len(REFUSALS))
-    interesting = any(f["detector"] == "secrets" for f in report["findings"])
-    return 1 if interesting else 0
+    code = exit_code_for(report, REFUSALS)
+    if code == 4:
+        print("\n%d detector error(s) -- this run did NOT clear the target."
+              % len(report["errors"]), file=sys.stderr)
+    elif code == 5:
+        print("\n%d refusal(s) -- part of this run was not covered."
+              % len(REFUSALS), file=sys.stderr)
+    return code
 
 
 if __name__ == "__main__":

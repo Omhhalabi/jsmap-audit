@@ -20,6 +20,11 @@ roe*.txt
 
 # bundle_monitor: snapshots may contain live credentials, and the config names real hosts
 bundle-monitor-state/
+# state_dir is configurable, so the default-deny must follow the FILE, not the
+# directory name someone happened to choose -- the same failure class as the leak
+# that forced this repo to be recreated: a default-deny that did not reach.
+**/latest.json
+*-state/
 bundle_monitor.config.json
 *config*.json
 !*.config.sample.json

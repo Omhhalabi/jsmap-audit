@@ -4,7 +4,9 @@ Analyze JavaScript bundles and their source maps. One file, stdlib only, no depe
 
 > **Authorized testing only.** Using this against systems you do not own or have written
 > permission to test is likely illegal where you are. You are responsible for holding that
-> permission before you pass `--roe`, and the authors accept no liability for how you use it.
+> permission before you pass `--roe` (`jsmap_audit`) or list a host in `scope`
+> (`bundle_monitor`), and the authors accept no liability for how you use it. Note that
+> `--fetch-maps` may disclose the target URL to `web.archive.org`.
 
 Point it at local files, live URLs, or a **Burp Suite export**, and it will:
 
@@ -169,10 +171,10 @@ grep -rn "api/v2" audit/src/
 ```
 
 ```
-audit/src/src/features/user/loadUser.js:6:  const r = await fetch(`${CFG.apiBase}/api/v2/widgets/fetch?id=${id}`);
+audit/src/src/features/catalog/loadWidget.js:41:  const r = await fetch(`${CFG.apiBase}/api/v2/widgets/fetch?id=${id}`);
 ```
 
-`report.json` holds every value in full — this is the copy to take a credential from, since
+`report.json` holds values up to 8 KB in full — this is the copy to take a credential from, since
 the HTML clips for display. No extra dependency needed:
 
 ```sh
@@ -207,7 +209,7 @@ python3 -c "import json;d=json.load(open('audit/report.json'));[print('-',n) for
 python3 -c "import json;d=json.load(open('audit/report.json'));[print('!',e) for e in d['errors']]"
 ```
 
-A non-empty `errors` list means a detector crashed, so its silence is not a clean result.
+A non-empty `errors` list means a detector or a map lookup failed, so its silence is not a clean result. The exit code says so too: `4` when a detector errored, `5` when something was refused — neither shares `0` with a clean run.
 
 With `jq`, if you have it:
 
@@ -335,7 +337,7 @@ Site map and Proxy history exports use the same `<item>` schema, so one flag rea
 
 **Offline by default.** A local path or a Burp import sends nothing.
 
-The two flags that generate traffic — `--fetch-maps` and `--verify` — both require `--roe`, and both refuse any host not in it:
+The two flags that generate traffic — `--fetch-maps` and `--verify` — both require `--roe`, and both refuse any host not in it (one exception: `web.archive.org` / `archive.org`, which `--fetch-maps` may query for an archived copy of a map; a redirect to those hosts is followed too, and labelled as the exemption rather than as in-scope):
 
 ```
 # scope.txt
@@ -373,7 +375,7 @@ Both bodies, always. When a map is recovered, the **shipped bundle is scanned as
 
 Every silence is written down. Scope refusals, fetch failures, missing input files, skipped directories, undecodable Burp items, bodies that failed to decompress, maps that were never found, and scripts referenced but not analyzed all appear in the report — not only on stderr. A refused run must not be indistinguishable from a clean one.
 
-Deduped, never truncated. One secret in 40 chunks is one entry listing all 40 locations. Values are shortened for display in the HTML only; `report.json` holds them in full, and that is the copy to take a credential from.
+Deduped, never truncated. One secret in 40 chunks is one entry listing all 40 locations. Values are shortened for display in the HTML only; `report.json` holds them up to an 8 KB cap, and that is the copy to take a credential from.
 
 ## Known limits
 
@@ -387,7 +389,7 @@ Read these before you call a bundle clean.
 
 ## Why the selftest matters
 
-A detector that silently matches nothing is indistinguishable from a clean target. `--selftest` runs 116 assertions: one planted item per detector, a clean file to prove they stay quiet, and a regression case for every blind spot ever found here.
+A detector that silently matches nothing is indistinguishable from a clean target. `--selftest` runs one planted item per detector, a clean file to prove they stay quiet, and a regression case for every blind spot ever found here.
 
 ```
 $ jsmap_audit.py --selftest
@@ -411,7 +413,7 @@ Every line in that list is there because the detector was once blind. A sample:
 
 | Was blind to | Because |
 |---|---|
-| `` `${base}/api/v2/users` `` | `RE_PATHLIKE` anchored the path at the quote, so the normal modern spelling matched **nothing** |
+| `` `${base}/api/v2/widgets` `` | `RE_PATHLIKE` anchored the path at the quote, so the normal modern spelling matched **nothing** |
 | `API_KEY`, `CLIENT_SECRET` | the pattern had no `re.I`, and UPPER_SNAKE is the dominant spelling in bundled config |
 | `X-Api-Key` | `_?` did not accept a dash |
 | `dbPassword`, `smtpPassword` | a `\b` before the key name fails between `b` and `P` |
@@ -447,15 +449,22 @@ Which is the argument for the selftest, not against the tool: the first run of t
 
 The tool parses files a target controls, so a few properties are tested rather than assumed:
 
-- Burp XML is parsed with no external entity resolution — XXE and entity-expansion cases are in the test sweep
+- Burp XML is parsed with `xml.etree.ElementTree`, which does not resolve external
+  entities — the parse aborts and the refusal is recorded rather than handing back a
+  short export as if it were whole. Internal entities *are* expanded, so item bodies
+  are capped and a hit on the cap is recorded too. An external-entity item, a
+  nested-entity item and a benign control are all in the test sweep
 - `sources` paths from a map are forced under the output directory; `webpack:///../../../etc/passwd` lands as `etc/passwd.js`
 - the HTML report escapes bundle content, and the Markdown report fences it so a crafted value cannot forge a clean `Secrets (0)` section
 - `--verify` never follows a redirect, so a `302` cannot hand a harvested Bearer token to another host
-- no regex has a nested quantifier behind an optional group; 3.3 MB of single-line minified JS scans in about a second
+- no regex has a nested quantifier behind an optional group. Measured on 3.3 MB of
+  single-line minified JS: about 3 seconds, and roughly linear in file size. Line
+  numbers are counted per finding, so a file with thousands of hits on one line pays
+  a little more -- 6,400 findings cost about twice 100, not sixty-four times
 
 ## Scope and intent
 
-For use on systems you are authorized to test. The network paths are opt-in, scope-gated, and read-only: `GET` requests only, no writes. The default mode sends no packets at all.
+For use on systems you are authorized to test. `jsmap_audit`'s network paths are opt-in, scope-gated and read-only: `GET` requests only, no writes, and the default mode sends no packets at all. `bundle_monitor` differs in two ways worth knowing before you schedule it: it `POST`s its summary to the webhook URL you configure, and it replays the JWTs it finds against hosts in its `scope` unless you pass `--no-validate`.
 
 ## Licence
 
